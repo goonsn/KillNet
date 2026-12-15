@@ -78,6 +78,11 @@ namespace Killcraft
 
         // ---- EnemySync's names for spawned enemies ----
 
+        private static bool IsLevelObject(SpawnableInstance s) =>
+            native.Contains(s.GetInstanceID())
+            || EnemySync.IsInTemplate(s.transform)
+            || (scene != "uk_construct" && s.transform.parent != null);
+
         // A spawned enemy (not one of the level's own): true, and its number here (0 until it has one).
         public static bool EnemyId(EnemyIdentifier eid, out uint id)
         {
@@ -92,7 +97,7 @@ namespace Killcraft
             {
                 inst = eid.GetComponentInChildren<EnemySpawnableInstance>(true);
             }
-            if (inst == null || native.Contains(inst.GetInstanceID()))
+            if (inst == null || IsLevelObject(inst))
             {
                 return false;
             }
@@ -315,7 +320,7 @@ namespace Killcraft
             {
                 int key = s.GetInstanceID();
                 seen.Add(key);
-                if (native.Contains(key) || byInst.ContainsKey(key) || !Usable(s))
+                if (byInst.ContainsKey(key) || !Usable(s) || IsLevelObject(s))
                 {
                     continue;
                 }
@@ -748,7 +753,8 @@ namespace Killcraft
             {
                 // (Its radiance: the rest is EnemySync's.)
                 SavedEnemy saved = JsonConvert.DeserializeObject<SavedEnemy>(json);
-                if (saved != null && saved.Radiance != null && item.Inst is EnemySpawnableInstance e)
+                if (saved != null && saved.Radiance != null && item.Inst is EnemySpawnableInstance e
+                    && e.eid != null && e.gameObject.activeInHierarchy && e.eid.gameObject.activeInHierarchy)
                 {
                     try
                     {

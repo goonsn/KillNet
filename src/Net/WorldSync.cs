@@ -48,6 +48,8 @@ namespace Killcraft
             itemIds.Clear();
             zones.Clear();
             wavesFromOthers.Clear();
+            pendingWaves.Clear();
+            wavesCheckAt = -100f;
             doors = new DoorController[0];
             doorsAt = -100f;
             arenaInside.Clear();
@@ -195,6 +197,8 @@ namespace Killcraft
         // all (an enemy that didn't die here, or was never woken here, doesn't hold anyone up).
 
         private static readonly HashSet<ActivateNextWave> wavesFromOthers = new HashSet<ActivateNextWave>();
+        private static readonly HashSet<(uint Id, byte Index)> pendingWaves = new HashSet<(uint Id, byte Index)>();
+        private static float wavesCheckAt = -100f;
 
         private static void WaveBefore(ActivateNextWave __instance, out bool __state) => __state = __instance != null && __instance.activated;
 
@@ -202,7 +206,7 @@ namespace Killcraft
         {
             try
             {
-                if (__state || __instance == null || !__instance.activated || wavesFromOthers.Contains(__instance) || !Room.Sharing || ReplayPlayer.Active)
+                if (__state || __instance == null || !__instance.activated || wavesFromOthers.Contains(__instance) || EnemySync.IsInTemplate(__instance.transform) || !Room.Sharing || ReplayPlayer.Active)
                 {
                     return;
                 }
@@ -220,12 +224,23 @@ namespace Killcraft
             }
         }
 
+        private static void ClearWave(ActivateNextWave anw, bool log)
+        {
+            wavesFromOthers.Add(anw);
+            anw.deadEnemies = Mathf.Max(anw.deadEnemies, anw.enemyCount);
+            if (log)
+            {
+                Plugin.Log.LogInfo($"KillNet: another player cleared {anw.name}'s wave: cleared here too");
+            }
+        }
+
         private static void HandleWave(uint id, BinaryReader r)
         {
             byte index = r.ReadByte();
+            bool alreadyActivated = false;
             foreach (ActivateNextWave anw in Resources.FindObjectsOfTypeAll<ActivateNextWave>())
             {
-                if (anw == null || !anw.gameObject.scene.IsValid() || EnemySync.PathId(anw.transform) != id)
+                if (anw == null || !anw.gameObject.scene.IsValid() || !anw.gameObject.scene.isLoaded || EnemySync.IsInTemplate(anw.transform) || EnemySync.PathId(anw.transform) != id)
                 {
                     continue;
                 }
@@ -234,13 +249,53 @@ namespace Killcraft
                 {
                     continue;
                 }
-                if (!anw.activated)
+                if (!anw.gameObject.activeInHierarchy)
                 {
-                    wavesFromOthers.Add(anw);
-                    anw.deadEnemies = Mathf.Max(anw.deadEnemies, anw.enemyCount);
-                    Plugin.Log.LogInfo($"KillNet: another player cleared {anw.name}'s wave: cleared here too");
+                    continue;
                 }
+                if (anw.activated)
+                {
+                    alreadyActivated = true;
+                }
+                else
+                {
+                    ClearWave(anw, !wavesFromOthers.Contains(anw));
+                }
+            }
+            // (Kept until the active wave actually finishes: a wave cleared before this player's
+            // room/wave turned on, or before its Start() set enemyCount, is cleared once active.)
+            if (!alreadyActivated)
+            {
+                pendingWaves.Add((id, index));
+            }
+        }
+
+        private static void PendingWaves()
+        {
+            if (pendingWaves.Count == 0 || Time.unscaledTime - wavesCheckAt < 0.5f)
+            {
                 return;
+            }
+            wavesCheckAt = Time.unscaledTime;
+            foreach (ActivateNextWave anw in UnityEngine.Object.FindObjectsOfType<ActivateNextWave>())
+            {
+                if (anw == null || !anw.gameObject.activeInHierarchy || EnemySync.IsInTemplate(anw.transform))
+                {
+                    continue;
+                }
+                uint id = EnemySync.PathId(anw.transform);
+                byte index = (byte)Array.IndexOf(anw.GetComponents<ActivateNextWave>(), anw);
+                var key = (id, index);
+                if (!pendingWaves.Contains(key))
+                {
+                    continue;
+                }
+                if (anw.activated)
+                {
+                    pendingWaves.Remove(key);
+                    continue;
+                }
+                ClearWave(anw, !wavesFromOthers.Contains(anw));
             }
         }
 
@@ -593,6 +648,10 @@ namespace Killcraft
         public static void Frame(List<Vector3> others)
         {
             // (Alone: nothing to do; its searches of the level were stutters for nothing.)
+            if (Room.Shared)
+            {
+                PendingWaves();
+            }
             if (Room.Shared && others.Count > 0)
             {
                 ArenaDoors(others);

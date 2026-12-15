@@ -831,10 +831,10 @@ namespace Killcraft
         // copy of its room, or a boss whose fight is already on: not woken (why), else null.
         private static readonly HashSet<int> wokenHere = new HashSet<int>(), refusedTold = new HashSet<int>();
 
-        private static bool InTemplate(EnemyIdentifier eid)
+        internal static bool IsInTemplate(Transform t)
         {
             RefreshTemplates();
-            for (Transform t = eid.transform; t != null; t = t.parent)
+            for (; t != null; t = t.parent)
             {
                 if (templates.Contains(t.gameObject))
                 {
@@ -843,6 +843,8 @@ namespace Killcraft
             }
             return false;
         }
+
+        private static bool InTemplate(EnemyIdentifier eid) => eid != null && IsInTemplate(eid.transform);
 
         private static string WakeRefused(EnemyIdentifier eid)
         {
@@ -1008,6 +1010,7 @@ namespace Killcraft
         private static void AfterRespawn(CheckPoint __instance)
         {
             RestoreRooms();
+            CheckpointsChanged();
             respawnedAt = __instance;
             respawnTime = Time.unscaledTime;
             NewMovement nm = MonoSingleton<NewMovement>.Instance;
