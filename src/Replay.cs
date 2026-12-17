@@ -68,7 +68,8 @@ namespace Killcraft
         public sealed class PlayerMeta
         {
             public int Id;
-            public string Name = "", SteamId = "", Body = "", Lights = "", Wings = "";
+            public string Name = "", SteamId = "", Body = "", Lights = "", Wings = "", Metal = "";
+            public float Shininess;
             public int ColorIndex = -1;
         }
 
@@ -81,18 +82,21 @@ namespace Killcraft
             // (Unity's JSON leaves an array of these out: kept as plain arrays, made into them on load.)
             [NonSerialized] public PlayerMeta[] Players = new PlayerMeta[0];
             public int[] PlayerIds = new int[0], PlayerColors = new int[0];
-            public string[] PlayerNames = new string[0], PlayerSteam = new string[0], PlayerBody = new string[0], PlayerLights = new string[0], PlayerWings = new string[0];
+            public string[] PlayerNames = new string[0], PlayerSteam = new string[0], PlayerBody = new string[0], PlayerLights = new string[0], PlayerWings = new string[0], PlayerMetal = new string[0];
+            public float[] PlayerShininess = new float[0];
 
             public void Pack()
             {
                 int n = Players.Length;
                 PlayerIds = new int[n]; PlayerColors = new int[n];
-                PlayerNames = new string[n]; PlayerSteam = new string[n]; PlayerBody = new string[n]; PlayerLights = new string[n]; PlayerWings = new string[n];
+                PlayerNames = new string[n]; PlayerSteam = new string[n]; PlayerBody = new string[n]; PlayerLights = new string[n]; PlayerWings = new string[n]; PlayerMetal = new string[n];
+                PlayerShininess = new float[n];
                 for (int k = 0; k < n; k++)
                 {
                     PlayerMeta p = Players[k];
                     PlayerIds[k] = p.Id; PlayerColors[k] = p.ColorIndex;
-                    PlayerNames[k] = p.Name ?? ""; PlayerSteam[k] = p.SteamId ?? ""; PlayerBody[k] = p.Body ?? ""; PlayerLights[k] = p.Lights ?? ""; PlayerWings[k] = p.Wings ?? "";
+                    PlayerNames[k] = p.Name ?? ""; PlayerSteam[k] = p.SteamId ?? ""; PlayerBody[k] = p.Body ?? ""; PlayerLights[k] = p.Lights ?? ""; PlayerWings[k] = p.Wings ?? ""; PlayerMetal[k] = p.Metal ?? "";
+                    PlayerShininess[k] = Mathf.Clamp01(p.Shininess);
                 }
             }
 
@@ -106,13 +110,15 @@ namespace Killcraft
                     {
                         Id = PlayerIds[k],
                         ColorIndex = At(PlayerColors, k, -1),
-                        Name = At(PlayerNames, k), SteamId = At(PlayerSteam, k), Body = At(PlayerBody, k), Lights = At(PlayerLights, k), Wings = At(PlayerWings, k),
+                        Name = At(PlayerNames, k), SteamId = At(PlayerSteam, k), Body = At(PlayerBody, k), Lights = At(PlayerLights, k), Wings = At(PlayerWings, k), Metal = At(PlayerMetal, k),
+                        Shininess = At(PlayerShininess, k, 0f),
                     };
                 }
             }
 
             private static string At(string[] a, int k) => a != null && k < a.Length && a[k] != null ? a[k] : "";
             private static int At(int[] a, int k, int or) => a != null && k < a.Length ? a[k] : or;
+            private static float At(float[] a, int k, float or) => a != null && k < a.Length ? a[k] : or;
         }
 
         [Serializable]
@@ -552,6 +558,8 @@ namespace Killcraft
                         Body = Hex(p.Body),
                         Lights = Hex(p.Lights),
                         Wings = Hex(p.Wings),
+                        Metal = Hex(p.Metal),
+                        Shininess = p.Shininess,
                     });
                 }
                 if (players.Count == 0)

@@ -522,7 +522,7 @@ namespace Killcraft
             InputForward.UltrakillMoves = ultrakillDrives && !screenOpen;
             { long kcT = Perf.Now(); InputForward.Frame(controlled != null && puppet && !paused && !McCommand.Busy && !Typing.Active, screenOpen, Screen.width, Screen.height); Perf.Add("InputForward.Frame", kcT); }
             // (Also while Minecraft is on its way to V1, as through a Nether portal: no flash of ULTRAKILL's HUD.)
-            { long kcT = Perf.Now(); HudHider.Frame(controlled != null || MinosMode.IAmMinos, nm); Perf.Add("HudHider.Frame", kcT); }
+            { long kcT = Perf.Now(); HudHider.Frame(controlled != null || MinosMode.IAmMinos || (ReplayPlayer.Active && ReplayCamera.Enabled), nm); Perf.Add("HudHider.Frame", kcT); }
             // (Before Combat publishes the damage requests MobHits makes.)
             { long kcT = Perf.Now(); MobHits.Frame(mcDisabled && inGame && !loading && haveMc && mcInWorld && !nm.dead, haveMc ? Coords.ToUnity(mc.X, mc.Y, mc.Z) : Vector3.zero); Perf.Add("MobHits.Frame", kcT); }
             { long kcT = Perf.Now(); Combat.Frame(alive && inGame && mcInWorld && !mcDisabled, inGame && haveMc && mcInWorld, netherFree, nm); Perf.Add("Combat.Frame", kcT); }

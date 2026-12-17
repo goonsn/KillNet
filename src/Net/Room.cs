@@ -44,6 +44,17 @@ namespace Killcraft
         // The level's goings-on worth saying: to others here, or kept for this run's replay.
         public static bool Sharing => Shared || Replay.Recording;
 
+        public static void ResetLobby()
+        {
+            MyId = authorityId = 0;
+            Peers.Clear();
+            Uuids.Clear();
+            heardAt = presenceAt = -100f;
+            Pvp = false;
+            PvpDamage = 1f;
+            HostMinecraft = Collision = true;
+        }
+
         public static void Frame(uint level, bool inLevel, bool ultrakillMode, bool nether)
         {
             byte flags = (byte)((ultrakillMode ? 1 : 0) | (nether ? 2 : 0) | (inLevel ? 4 : 0));

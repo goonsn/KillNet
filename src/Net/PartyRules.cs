@@ -103,6 +103,18 @@ namespace Killcraft
             return false;
         }
 
+        public static void ResetLobby()
+        {
+            wasOwner = false;
+            lobbyWas = 0;
+            heardAt = sentAt = -100f;
+            heardMode = ModeCoop;
+            heardVote = heardLayer = false;
+            heardScore = true;
+            heardEnemy = 0.25f;
+            heardBoss = 0.5f;
+        }
+
         public static void Frame()
         {
             if (!SteamNet.InLobby)

@@ -471,6 +471,17 @@ namespace KillNetLauncher
                 string plugins = Path.Combine(game, "BepInEx", "plugins");
                 Directory.CreateDirectory(plugins);
                 Extract(zip, plugins, "Killcraft/", p => progress("INSTALLING " + rel.Version, p));
+                // Older releases have no selector. Only install the dedicated preloader entry.
+                using (ZipArchive archive = ZipFile.OpenRead(zip))
+                {
+                    ZipArchiveEntry selector = archive.GetEntry("patchers/KillNet.Selector.dll");
+                    if (selector != null)
+                    {
+                        string patchers = Path.Combine(game, "BepInEx", "patchers");
+                        Directory.CreateDirectory(patchers);
+                        selector.ExtractToFile(Path.Combine(patchers, "KillNet.Selector.dll"), true);
+                    }
+                }
                 File.WriteAllText(Path.Combine(ModFolder(game), "version.txt"), rel.Version);
             });
         }

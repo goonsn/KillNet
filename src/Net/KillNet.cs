@@ -24,7 +24,7 @@ namespace Killcraft
         // Types.
         public const byte Presence = 1, PlayerState = 2, Room = 100, HidePlayers = 200;
 
-        private const int MaxFrame = 30000;
+        internal const int MaxFrame = 30000;
 #if KILLNET_ONLY
         // (KillNet's own build: Steam only, no Minecraft to talk to.)
         public static bool Connected => SteamNet.InLobby;
@@ -200,6 +200,8 @@ namespace Killcraft
         }
 
         private static readonly Queue<byte[]> steamInbox = new Queue<byte[]>();
+
+        public static void ClearPartyInbox() => steamInbox.Clear();
 
         public static void Receive(Action<int, byte, BinaryReader> handle)
         {

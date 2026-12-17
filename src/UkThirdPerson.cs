@@ -52,7 +52,8 @@ namespace Killcraft
                 Plugin.Log.LogInfo($"third person: {(mode == 0 ? "off" : mode == 1 ? "from behind" : "from the front")}");
             }
             // (Not as Minos Prime: his own camera, MinosControl.)
-            bool want = mode != 0 && ultrakillMode && inGame && camera != null && camera.cam != null && !MinosMode.IAmMinos;
+            bool want = mode != 0 && ultrakillMode && inGame && camera != null && camera.cam != null
+                && !MinosMode.IAmMinos && !ReplayPlayer.Active && !ReplayPlayer.Pending;
             if (want && !on)
             {
                 Start(camera);

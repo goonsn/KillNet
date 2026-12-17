@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Core>$(GameDir)\BepInEx\core</Core>
+    <Managed>$(GameDir)\ULTRAKILL_Data\Managed</Managed>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Use the same Mono drawing and framework types that the game loads. -->
+    <Reference Include="mscorlib;System;System.Core;System.Drawing;netstandard" Private="false" />
+    <EmbeddedResource Include="../launcher/design/fonts/VCR_OSD_Replayed.ttf" LogicalName="vcr.ttf" />
+    <EmbeddedResource Include="../launcher/app/FONT-LICENSE.txt" LogicalName="FONT-LICENSE.txt" />
+    <Reference Include="BepInEx" HintPath="$(Core)\BepInEx.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(Core)\0Harmony.dll" Private="false" />
+    <Reference Include="Mono.Cecil" HintPath="$(Core)\Mono.Cecil.dll" Private="false" />
+  </ItemGroup>
+  <PropertyGroup>
+    <AssemblySearchPaths>$(Managed);$(AssemblySearchPaths)</AssemblySearchPaths>
+  </PropertyGroup>
+</Project>

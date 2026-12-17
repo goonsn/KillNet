@@ -18,6 +18,16 @@ namespace Killcraft
 
         public static string Mine => mine;
 
+        public static void Remove(int id) => votes.Remove(id);
+
+        public static void ResetLobby()
+        {
+            votes.Clear();
+            mine = lastScene = "";
+            wasOn = false;
+            sentAt = -100f;
+        }
+
         public static void Frame()
         {
             bool on = PartyRules.Vote;
@@ -66,7 +76,7 @@ namespace Killcraft
         public static void Handle(int from, BinaryReader r)
         {
             string scene = r.ReadString();
-            if (scene.Length > 64)
+            if (!PartyRules.Vote || scene.Length > 64)
             {
                 return;
             }

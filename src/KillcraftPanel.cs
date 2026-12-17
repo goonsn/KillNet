@@ -815,11 +815,15 @@ namespace Killcraft
                     Plugin.VoiceMode.Value = 0;
                 }
             }, 0f, 38f, 160f, 34f, TextAlignmentOptions.Center, true, 3f);
-            UiButton mode = Ui.Dropdown(p, 19f, 0f, 80f, colW, 34f, new[] { "PUSH TO TALK", "VOICE ACTIVATION" },
-                () => (Plugin.VoiceMode.Value == 0 ? lastMicMode : Plugin.VoiceMode.Value) == 2 ? 1 : 0,
+            UiButton mode = Ui.Dropdown(p, 19f, 0f, 80f, colW, 34f, new[] { "PUSH TO TALK", "VOICE ACTIVATION", "TOGGLE TO TALK" },
+                () =>
+                {
+                    int vm = Plugin.VoiceMode.Value == 0 ? lastMicMode : Plugin.VoiceMode.Value;
+                    return vm == 2 ? 1 : vm == 3 ? 2 : 0;
+                },
                 i =>
                 {
-                    int v = i == 1 ? 2 : 1;
+                    int v = i == 1 ? 2 : i == 2 ? 3 : 1;
                     lastMicMode = v;
                     if (Plugin.VoiceMode.Value != 0)
                     {
@@ -843,8 +847,12 @@ namespace Killcraft
                 volText.text = $"{Mathf.RoundToInt(Plugin.VoiceVolume.Value * 100f)}%";
             });
             SwitchRow(p, r, 306f, colW, "ENVIRONMENT FX", () => Plugin.VoiceEffects.Value, v => Plugin.VoiceEffects.Value = v);
-            TextMeshProUGUI foot = Ui.Text(p, $"Quality, device and activation level are Steam's (its voice settings). The push-to-talk key is in OPTIONS > {Brand.Name} > VOICE CHAT.",
-                14f, new Color(0.45f, 0.45f, 0.45f), TextAlignmentOptions.TopLeft, 0f, 348f, colW, 52f);
+            Ui.Text(p, "CHAT TTS", 19f, Color.white, TextAlignmentOptions.MidlineLeft, 0f, 342f, 118f, 30f);
+            UiButton ttsMode = Ui.Dropdown(p, 16f, 122f, 342f, colW - 214f, 30f, new[] { "OFF", "OTHERS", "EVERYONE" },
+                () => Mathf.Clamp(Plugin.ChatTts.Value, 0, 2), v => Plugin.ChatTts.Value = v);
+            Ui.Button(p, "TEST", 16f, Voice.TestTts, colW - 82f, 342f, 82f, 30f, TextAlignmentOptions.Center, true, 3f);
+            TextMeshProUGUI foot = Ui.Text(p, $"Quality, device and activation level are Steam's (its voice settings). The voice key is in OPTIONS > {Brand.Name} > VOICE CHAT.",
+                14f, new Color(0.45f, 0.45f, 0.45f), TextAlignmentOptions.TopLeft, 0f, 384f, colW, 52f);
             foot.enableWordWrapping = true;
             Ui.Line(p, new Color(0.35f, 0.35f, 0.35f), PageW * 0.5f, 0f, 2f, pageH);
             // Right: the players.
@@ -861,9 +869,14 @@ namespace Killcraft
                 mic.On = false;
                 mic.Refresh();
                 mode.Refresh();
+                ttsMode.Refresh();
                 test.On = Voice.TestingMic;
                 test.Refresh();
-                micCaption.text = m == 0 ? "MIC OFF" : m == 2 ? "ALWAYS LISTENING" : $"HOLD {(Plugin.VoiceKey.Value ?? "V").ToUpperInvariant()} TO TALK";
+                string keyLabel = (Plugin.VoiceKey.Value ?? "V").ToUpperInvariant();
+                micCaption.text = m == 0 ? "MIC OFF"
+                    : m == 2 ? "ALWAYS LISTENING"
+                    : m == 3 ? $"PRESS {keyLabel} TO TOGGLE ({(Voice.ToggleOpen ? "LIVE" : "MUTED")})"
+                    : $"HOLD {keyLabel} TO TALK";
                 vol.Set(Mathf.InverseLerp(0f, 3f, Plugin.VoiceVolume.Value));
                 volText.text = $"{Mathf.RoundToInt(Plugin.VoiceVolume.Value * 100f)}%";
                 VoiceRows(colW);
@@ -994,6 +1007,7 @@ namespace Killcraft
             Toggle(list, r, "Third person (F)", () => Plugin.SpectateThirdPerson.Value, v => Plugin.SpectateThirdPerson.Value = v);
             Section(list, "YOUR LOOK", "How the others see your V1.");
             LookPicker(list, r);
+            Slider(list, r, "Armour shininess", 0f, 1f, () => Plugin.BodyShininess.Value, v => Plugin.BodyShininess.Value = v, v => $"{Mathf.RoundToInt(v * 100f)}%");
             Cycle(list, r, "Your colour (name, card)", () => Plugin.MyColor.Value >= 0 && Plugin.MyColor.Value < Profiles.Colors.Length ? Profiles.Colors[Plugin.MyColor.Value].Name : "AUTO",
                 () => Plugin.MyColor.Value = Plugin.MyColor.Value + 1 >= Profiles.Colors.Length ? -1 : Plugin.MyColor.Value + 1);
             Section(list, "YOUR HAT", "On your V1 for the others; for you in third person (F5).");
@@ -1121,6 +1135,7 @@ namespace Killcraft
             Toggle(list, r, "Rejoin by itself after a drop or a crash", () => Plugin.AutoRejoin.Value, v => Plugin.AutoRejoin.Value = v);
             Toggle(list, r, "Back on solid ground if you fall out", () => Plugin.OutOfMapRescue.Value, v => Plugin.OutOfMapRescue.Value = v);
             Toggle(list, r, "Voices from their V1", () => Plugin.VoiceProximity.Value, v => Plugin.VoiceProximity.Value = v);
+            Toggle(list, r, "Steam Rich Presence (level and party size)", () => Plugin.SteamRichPresence.Value, v => Plugin.SteamRichPresence.Value = v);
             Section(list, "DYING IN A PARTY", "While someone else in the party is still alive in the level.");
             Toggle(list, r, "Spectate them until a checkpoint", () => Plugin.SpectateOnDeath.Value, v => Plugin.SpectateOnDeath.Value = v);
             Toggle(list, r, "Teammates can revive you", () => Plugin.Revive.Value, v => Plugin.Revive.Value = v);
@@ -1223,18 +1238,21 @@ namespace Killcraft
             Ui.Button(row, button, 15f, click, Control, 5f, 120f, 30f, TextAlignmentOptions.Center, true, 3f);
         }
 
-        // YOUR LOOK: which part (V1, its lights, its wings' glow) on the left, a colour wheel and a
-        // brightness bar for it, and on the right the colour as it is and V1'S OWN. Dragging shows the
-        // colour; letting go puts it on.
-        private static readonly string[] LookParts = { "V1'S COLOUR", "LIGHTS", "WINGS' GLOW" };
+        // YOUR LOOK: which part (V1, its lights, its wings' glow, its metal) on the left, a colour wheel
+        // and a brightness bar for it, and on the right the colour as it is and V1'S OWN. Dragging shows
+        // the colour; letting go puts it on.
+        private static readonly string[] LookParts = { "V1'S COLOUR", "LIGHTS", "WINGS' GLOW", "METAL" };
         // (V1's own colours, shown while a part has none of the player's.)
-        private static readonly Color[] LookOwn = { new Color(0.24f, 0.42f, 1f), new Color(1f, 0.8f, 0.2f), new Color(1f, 0.5f, 0.15f) };
+        private static readonly Color[] LookOwn =
+        {
+            new Color(0.24f, 0.42f, 1f), new Color(1f, 0.8f, 0.2f), new Color(1f, 0.5f, 0.15f), new Color(0.55f, 0.55f, 0.55f),
+        };
         private static int lookPart;
         private static float pickH, pickS, pickV = 1f;
         private static bool picking;
         private static Texture2D brightTex;
 
-        private static string LookGet(int part) => ((part == 0 ? Plugin.BodyColour.Value : part == 1 ? Plugin.LightsColour.Value : Plugin.WingsColour.Value) ?? "").Trim().TrimStart('#').ToUpperInvariant();
+        private static string LookGet(int part) => ((part == 0 ? Plugin.BodyColour.Value : part == 1 ? Plugin.LightsColour.Value : part == 2 ? Plugin.WingsColour.Value : Plugin.MetalColour.Value) ?? "").Trim().TrimStart('#').ToUpperInvariant();
 
         private static void LookSet(int part, string hex)
         {
@@ -1246,9 +1264,13 @@ namespace Killcraft
             {
                 Plugin.LightsColour.Value = hex;
             }
-            else
+            else if (part == 2)
             {
                 Plugin.WingsColour.Value = hex;
+            }
+            else
+            {
+                Plugin.MetalColour.Value = hex;
             }
         }
 
@@ -1261,8 +1283,8 @@ namespace Killcraft
         private static void LookPicker(Transform list, List<Action> refresh)
         {
             RectTransform row = Ui.Row(list, 254f);
-            var parts = new UiButton[3];
-            var chips = new Image[3];
+            var parts = new UiButton[4];
+            var chips = new Image[4];
             UiButton own = null;
             TextMeshProUGUI hexText = null;
             Image preview = null;
@@ -1291,7 +1313,7 @@ namespace Killcraft
             };
             Action show = () =>
             {
-                for (int k = 0; k < 3; k++)
+                for (int k = 0; k < 4; k++)
                 {
                     parts[k].On = k == lookPart;
                     parts[k].Refresh();
@@ -1313,7 +1335,7 @@ namespace Killcraft
             };
 
             // Left: the part being coloured, each with its colour as it is now.
-            for (int k = 0; k < 3; k++)
+            for (int k = 0; k < 4; k++)
             {
                 int part = k;
                 parts[k] = Ui.Button(row, LookParts[k], 16f, () =>
@@ -1321,13 +1343,13 @@ namespace Killcraft
                     lookPart = part;
                     picking = false;
                     show();
-                }, 12f, 8f + k * 54f, 276f, 44f, TextAlignmentOptions.Center, true, 3f);
+                }, 12f, 8f + k * 44f, 276f, 38f, TextAlignmentOptions.Center, true, 3f);
                 parts[k].TextOn = Color.black;
-                Ui.Image(parts[k].transform, Ui.SmallFill, Color.black, 238f, 8f, 30f, 28f);
-                chips[k] = Ui.Image(parts[k].transform, Ui.SmallFill, Color.white, 241f, 11f, 24f, 22f);
+                Ui.Image(parts[k].transform, Ui.SmallFill, Color.black, 238f, 5f, 30f, 28f);
+                chips[k] = Ui.Image(parts[k].transform, Ui.SmallFill, Color.white, 241f, 8f, 24f, 22f);
             }
             TextMeshProUGUI hint = Ui.Text(row, "Drag round the wheel for the colour, the bar for how bright. It goes on when you let go.",
-                14f, Ui.Grey, TextAlignmentOptions.TopLeft, 12f, 172f, 276f, 72f);
+                14f, Ui.Grey, TextAlignmentOptions.TopLeft, 12f, 186f, 276f, 60f);
             hint.enableWordWrapping = true;
 
             // The wheel (a dark disc behind it), the chosen point on it.

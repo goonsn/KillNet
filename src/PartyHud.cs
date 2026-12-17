@@ -84,7 +84,7 @@ namespace Killcraft
         public static void Frame(bool inLevel, bool paused)
         {
             Waiting();
-            bool want = (inLevel || Time.unscaledTime < bannerUntil) && !paused && !PartyMenu.Open;
+            bool want = (inLevel || Time.unscaledTime < bannerUntil) && !paused && !PartyMenu.Open && !ReplayCamera.Enabled;
             if (!want)
             {
                 if (canvas != null && canvas.gameObject.activeSelf)

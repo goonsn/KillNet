@@ -135,6 +135,16 @@ namespace Killcraft
             Start(level, false);
         }
 
+        public static void ResetLobby()
+        {
+            ForParty = false;
+            loaded = "";
+            if (Active)
+            {
+                End();
+            }
+        }
+
         private static void Abort()
         {
             if (!Active)

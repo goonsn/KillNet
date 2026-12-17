@@ -110,11 +110,6 @@ namespace Killcraft
         public static void BeforePickUp(Punch punch, Transform target) { }
     }
 
-    internal static class HudHider
-    {
-        public static void Frame(bool hide, NewMovement nm) { }
-    }
-
     internal static class InputForward
     {
         public static bool UltrakillMoves, UsingItem;

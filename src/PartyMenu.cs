@@ -1034,7 +1034,7 @@ namespace Killcraft
             switch (n)
             {
                 case 0:
-                    Plugin.VoiceMode.Value = (Plugin.VoiceMode.Value + 1) % 3;
+                    Plugin.VoiceMode.Value = (Plugin.VoiceMode.Value + 1) % 4;
                     break;
                 case 1:
                     Voice.TestingMic = !Voice.TestingMic;
@@ -1055,6 +1055,7 @@ namespace Killcraft
             {
                 case 0: return "OFF";
                 case 2: return "OPEN MIC";
+                case 3: return $"TOGGLE TO TALK ({(Plugin.VoiceKey.Value ?? "V").ToUpperInvariant()})";
                 default: return $"PUSH TO TALK ({(Plugin.VoiceKey.Value ?? "V").ToUpperInvariant()})";
             }
         }

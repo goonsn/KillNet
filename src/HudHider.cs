@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace Killcraft
 {
-    // While Minecraft drives the player its own HUD (hotbar, hearts, crosshair) replaces ULTRAKILL's:
+    // In free camera or while Minecraft drives the player, hide ULTRAKILL's own HUD:
     // V1's health/weapon panel, style meter, crosshair and the cheats banner are hidden (by disabling
     // their canvases and graphics, so the scripts behind them keep running) and restored afterwards.
     // Pause menu, level-end screen and subtitles stay.

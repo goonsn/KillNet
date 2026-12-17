@@ -18,11 +18,13 @@ namespace Killcraft
     //  - hook points (the whiplash's): what grabbing one, being pulled to one or pulling a switch one does
     //    in the level (its events: a door, a lift, a bridge) happens in the others' too, and a pulled
     //    switch goes dark and comes back there as here;
-    //  - lifts (Elevator, Fraud's): sent to a floor by one player, they go there in the others' too.
+    //  - lifts (Elevator, Fraud's): sent or teleported to a floor by one player, they go there in the
+    //    others' too;
+    //  - Deathcatchers: the authority drives their countdown and puppet respawns for the room.
     internal static class WorldSync
     {
         public const byte Broke = 21;
-        private const byte KindGlass = 0, KindBreakable = 1, KindPlaced = 2, KindTaken = 3, KindWave = 4, KindHook = 5, KindLift = 6;
+        private const byte KindGlass = 0, KindBreakable = 1, KindPlaced = 2, KindTaken = 3, KindWave = 4, KindHook = 5, KindLift = 6, KindLiftTeleport = 7, KindDeathcatcher = 8;
         private const byte HookGrabbed = 0, HookLetGo = 1, HookReached = 2, HookSwitch = 3;
 
         private static bool applying;
@@ -39,6 +41,7 @@ namespace Killcraft
         private static readonly AccessTools.FieldRef<DoorController, bool> enemyIn = AccessTools.FieldRefAccess<DoorController, bool>("enemyIn");
         private static readonly AccessTools.FieldRef<DoorController, List<EnemyIdentifier>> doorUsers =
             AccessTools.FieldRefAccess<DoorController, List<EnemyIdentifier>>("doorUsers");
+        private static readonly System.Reflection.MethodInfo deathcatcherRespawn = AccessTools.Method(typeof(Deathcatcher), "RespawnPuppets");
 
         public static void LevelChanged()
         {
@@ -66,6 +69,21 @@ namespace Killcraft
             After(harmony, typeof(HookPoint), nameof(HookPoint.Reached), nameof(HookReachedAfter), new[] { typeof(Vector3) });
             After(harmony, typeof(HookPoint), nameof(HookPoint.SwitchPulled), nameof(HookSwitchAfter));
             Hook(harmony, typeof(Elevator), nameof(Elevator.MoveToFloor), nameof(LiftBefore), nameof(LiftAfter));
+            After(harmony, typeof(Elevator), nameof(Elevator.TeleportToFloor), nameof(LiftTeleportAfter));
+            Before(harmony, typeof(Deathcatcher), "Update", nameof(DeathcatcherUpdateBefore));
+            After(harmony, typeof(Deathcatcher), "RespawnPuppets", nameof(DeathcatcherRespawnAfter));
+        }
+
+        private static void Before(Harmony harmony, Type type, string method, string prefix, Type[] args = null)
+        {
+            try
+            {
+                harmony.Patch(AccessTools.Method(type, method, args), prefix: new HarmonyMethod(typeof(WorldSync), prefix));
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogError($"KillNet: couldn't hook ULTRAKILL's {type.Name}.{method} ({e.Message}); it won't happen for other players");
+            }
         }
 
         private static void After(Harmony harmony, Type type, string method, string postfix, Type[] args = null)
@@ -182,6 +200,98 @@ namespace Killcraft
             catch (Exception e)
             {
                 Plugin.Log.LogWarning($"KillNet: couldn't move {lift.name} as another player did ({e.Message})");
+            }
+            finally
+            {
+                applying = false;
+            }
+        }
+
+        private static void LiftTeleportAfter(Elevator __instance, int target)
+        {
+            if (applying || __instance == null || !Room.Sharing || ReplayPlayer.Active)
+            {
+                return;
+            }
+            uint id = EnemySync.PathId(__instance.transform);
+            KillNet.Send(Broke, KillNet.ToRoom, w =>
+            {
+                w.Write(KindLiftTeleport);
+                w.Write(id);
+                w.Write(target);
+            });
+        }
+
+        private static void HandleLiftTeleport(uint id, BinaryReader r)
+        {
+            int target = r.ReadInt32();
+            Elevator lift = Lookup(KindLiftTeleport, id) as Elevator;
+            if (lift == null || lift.stops == null || target < 0 || target >= lift.stops.Length)
+            {
+                return;
+            }
+            applying = true;
+            try
+            {
+                lift.TeleportToFloor(target);
+                Plugin.Log.LogInfo($"KillNet: another player teleported {lift.name} to floor {target}: here too");
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning($"KillNet: couldn't teleport {lift.name} as another player did ({e.Message})");
+            }
+            finally
+            {
+                applying = false;
+            }
+        }
+
+        // ---- Deathcatchers ----
+
+        private static bool DeathcatcherUpdateBefore() => !Room.Shared || Room.IAmAuthority;
+
+        private static void DeathcatcherRespawnAfter(Deathcatcher __instance)
+        {
+            if (applying || __instance == null || !__instance.active || !Room.Sharing || !Room.IAmAuthority || ReplayPlayer.Active)
+            {
+                return;
+            }
+            uint id = EnemySync.PathId(__instance.transform);
+            KillNet.Send(Broke, KillNet.ToRoom, w =>
+            {
+                w.Write(KindDeathcatcher);
+                w.Write(id);
+            });
+        }
+
+        private static void HandleDeathcatcher(uint id)
+        {
+            Deathcatcher dc = Lookup(KindDeathcatcher, id) as Deathcatcher;
+            if (dc == null || !dc.isActiveAndEnabled)
+            {
+                return;
+            }
+            applying = true;
+            try
+            {
+                dc.countdownToRespawn = 0f;
+                if (dc.chargeSphere != null)
+                {
+                    dc.chargeSphere.gameObject.SetActive(false);
+                    if (dc.respawnEffect != null)
+                    {
+                        UnityEngine.Object.Instantiate(dc.respawnEffect, dc.chargeSphere.transform.position, Quaternion.identity);
+                    }
+                }
+                if (deathcatcherRespawn?.Invoke(dc, null) is System.Collections.IEnumerator routine)
+                {
+                    dc.StartCoroutine(routine);
+                }
+                Plugin.Log.LogInfo($"KillNet: {dc.name} respawned its puppets for the authority: here too");
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning($"KillNet: couldn't respawn puppets for {dc.name} ({e.Message})");
             }
             finally
             {
@@ -520,6 +630,16 @@ namespace Killcraft
                 HandleLift(id, r);
                 return;
             }
+            if (kind == KindLiftTeleport)
+            {
+                HandleLiftTeleport(id, r);
+                return;
+            }
+            if (kind == KindDeathcatcher)
+            {
+                HandleDeathcatcher(id);
+                return;
+            }
             Component thing = Lookup(kind, id);
             if (thing == null)
             {
@@ -553,7 +673,7 @@ namespace Killcraft
             {
                 return c;
             }
-            if (Time.unscaledTime - rescanAt < 5f)
+            if (Time.unscaledTime - rescanAt < 1f)
             {
                 return null;
             }
@@ -584,6 +704,13 @@ namespace Killcraft
                 if (e != null && e.gameObject.scene.IsValid() && e.gameObject.scene.isLoaded)
                 {
                     things[EnemySync.PathId(e.transform)] = e;
+                }
+            }
+            foreach (Deathcatcher dc in Resources.FindObjectsOfTypeAll<Deathcatcher>())
+            {
+                if (dc != null && dc.gameObject.scene.IsValid() && dc.gameObject.scene.isLoaded)
+                {
+                    things[EnemySync.PathId(dc.transform)] = dc;
                 }
             }
             return things.TryGetValue(id, out c) ? c : null;

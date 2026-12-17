@@ -245,6 +245,7 @@ namespace Killcraft
                 v => Plugin.PingKey.Value = PingKeys[Mathf.Clamp(v, 0, PingKeys.Length - 1)]);
             Toggle(party, "A speaker over whoever's talking", Plugin.TalkIcons);
             Toggle(party, "Party style meter in co-op (in place of ULTRAKILL's)", Plugin.PartyStyleOn);
+            Toggle(party, "Steam Rich Presence (level and party size)", Plugin.SteamRichPresence);
 
             SettingsCategory dying = Category("Dying in a party", "While someone else in the party is still alive in the level.");
             cats.Add(dying);
@@ -258,16 +259,18 @@ namespace Killcraft
 
             SettingsCategory voice = Category("Voice chat", "Through Steam: its microphone and levels (Steam's voice settings).");
             cats.Add(voice);
-            Dropdown(voice, "Voice chat", new[] { "OFF", "PUSH TO TALK", "OPEN MIC" }, () => Plugin.VoiceMode.Value, v =>
+            Dropdown(voice, "Voice chat", new[] { "OFF", "PUSH TO TALK", "OPEN MIC", "TOGGLE TO TALK" }, () => Plugin.VoiceMode.Value, v =>
             {
                 Plugin.VoiceMode.Value = v;
                 Plugin.Log.LogInfo($"options: voice chat {v}");
             });
-            Dropdown(voice, "Push to talk", Keys, () => Mathf.Max(0, Array.FindIndex(Keys, k => string.Equals(k, Plugin.VoiceKey.Value, StringComparison.OrdinalIgnoreCase))),
+            Dropdown(voice, "Voice key (push / toggle)", Keys, () => Mathf.Max(0, Array.FindIndex(Keys, k => string.Equals(k, Plugin.VoiceKey.Value, StringComparison.OrdinalIgnoreCase))),
                 v => Plugin.VoiceKey.Value = Keys[Mathf.Clamp(v, 0, Keys.Length - 1)]);
             Slider(voice, "Voice volume", 0f, 3f, Plugin.VoiceVolume);
             Toggle(voice, "Voices from their V1", Plugin.VoiceProximity);
             Toggle(voice, "Echo in big rooms, muffled underwater", Plugin.VoiceEffects);
+            Dropdown(voice, "Chat TTS (robotic V1 fallback)", new[] { "OFF", "OTHERS", "EVERYONE" },
+                () => Mathf.Clamp(Plugin.ChatTts.Value, 0, 2), v => Plugin.ChatTts.Value = v);
 
             SettingsCategory sh = Category("Shaders", "K turns them on and off in a level.");
             cats.Add(sh);

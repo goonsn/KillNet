@@ -39,7 +39,8 @@ namespace Killcraft
             public ulong SteamId;
             public string SteamName = "";
             public int ColorIndex = -1;
-            public Color32 Body, Lights, Wings;  // (alpha 0: V1's own)
+            public Color32 Body, Lights, Wings, Metal;  // (alpha 0: V1's own)
+            public float Shininess;
             // Each gun's paint (revolver .. rocket launcher, then the alternate ones): painted or
             // ULTRAKILL's own look, and its three colours.
             public readonly bool[] Painted = new bool[10];
@@ -52,6 +53,7 @@ namespace Killcraft
             public int Hat;
 
             public byte State;
+            public int Death;
             public int Hp = 100;
             public byte Flags;
             public string Scene = "";
@@ -210,6 +212,8 @@ namespace Killcraft
             m.Body = ParseColor(Plugin.BodyColour.Value);
             m.Lights = ParseColor(Plugin.LightsColour.Value);
             m.Wings = ParseColor(Plugin.WingsColour.Value);
+            m.Metal = ParseColor(Plugin.MetalColour.Value);
+            m.Shininess = Mathf.Clamp01(Plugin.BodyShininess.Value);
             if (Time.unscaledTime - paintAt > 2f)
             {
                 paintAt = Time.unscaledTime;
@@ -413,6 +417,9 @@ namespace Killcraft
                 w.Write(m.Code ?? "");
                 // (Newer: their hat.)
                 w.Write((byte)Mathf.Clamp(m.Hat, 0, 255));
+                // (Newer: V1's metal colour and armour shininess.)
+                WriteColor(w, m.Metal);
+                w.Write((byte)Mathf.RoundToInt(Mathf.Clamp01(m.Shininess) * 255f));
             });
         }
 
@@ -428,6 +435,7 @@ namespace Killcraft
                 w.Write(m.Seconds);
                 w.Write(m.Rank ?? "");
                 w.Write((sbyte)m.Difficulty);
+                w.Write(Spectate.Death);
             });
         }
 
@@ -475,6 +483,16 @@ namespace Killcraft
                         i.Code = code.Length > 16 ? "" : code;
                     }
                     i.Hat = r.BaseStream.Length - r.BaseStream.Position > 0 ? r.ReadByte() : 0;
+                    if (r.BaseStream.Length - r.BaseStream.Position >= 5)
+                    {
+                        i.Metal = ReadColor(r);
+                        i.Shininess = r.ReadByte() / 255f;
+                    }
+                    else
+                    {
+                        i.Metal = new Color32(0, 0, 0, 0);
+                        i.Shininess = 0f;
+                    }
                     i.ProfileAt = Time.unscaledTime;
                     break;
                 }
@@ -488,6 +506,7 @@ namespace Killcraft
                     i.Seconds = r.ReadSingle();
                     i.Rank = r.ReadString();
                     i.Difficulty = r.ReadSByte();
+                    i.Death = r.BaseStream.Length - r.BaseStream.Position >= sizeof(int) ? r.ReadInt32() : 0;
                     i.StatusAt = Time.unscaledTime;
                     break;
                 }
@@ -602,9 +621,19 @@ namespace Killcraft
             return "";
         }
 
-        public static void Forget()
+        public static void ResetLobby()
         {
-            others.Clear();
+            // Keep per-player mute/volume preferences and avatars across reconnects.
+            statusAt = profileAt = pingAt = -100f;
+            foreach (Info i in others.Values)
+            {
+                i.StatusAt = i.ProfileAt = -100f;
+                i.Scene = i.Code = "";
+                i.Flags = 0;
+                i.State = StateMenu;
+                i.Death = 0;
+                i.Ping = -1f;
+            }
         }
     }
 }

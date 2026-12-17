@@ -44,7 +44,8 @@ namespace Killcraft
         private static float revived, revivedAt = -100f;
 
         // Reviving someone: their id, how long so far.
-        private static readonly Dictionary<int, float> reviving = new Dictionary<int, float>();
+        private static readonly Dictionary<int, ReviveAttempt> reviving = new Dictionary<int, ReviveAttempt>();
+        public static int Death { get; private set; }
         private static float reviveSentAt;
         private static int shownReviving = int.MinValue;
         private static float shownRevivingProgress;
@@ -57,7 +58,16 @@ namespace Killcraft
 
         public static bool IsWatching => active && watching;
 
-        public static bool Revivable => active && Plugin.Revive.Value && !MinosMode.Round;
+        public static bool Revivable => active && !watching && Plugin.Revive.Value && !MinosMode.Round;
+
+        public static void ForgetPeer(int id) => reviving.Remove(id);
+
+        public static void ResetLobby()
+        {
+            pendingWatch = shownReviving = reviver = int.MinValue;
+            heardCheckpoint = false;
+            reviving.Clear();
+        }
 
         // A Minos Prime round: out, watching the V1s still in it.
         internal static void BeginFor(NewMovement nm)
@@ -152,6 +162,7 @@ namespace Killcraft
 
         private static void Begin(NewMovement nm)
         {
+            Death = Death == int.MaxValue ? 1 : Death + 1;
             active = true;
             startedAt = Time.unscaledTime;
             downAt = nm.transform.position;
@@ -306,22 +317,28 @@ namespace Killcraft
             }
             if (!inLevel || (SceneHelper.CurrentScene ?? "") != lastScene)
             {
+                reviving.Clear();
                 lastScene = inLevel ? SceneHelper.CurrentScene ?? "" : "";
                 heardCheckpoint = false;
             }
             Arriving(nm, inLevel);
             Menu(inLevel);
+            shownReviving = int.MinValue;
+            bool canRevive = !active && nm != null && !nm.dead && !paused && !MinosMode.Round && Room.Shared;
+            if (!canRevive)
+            {
+                foreach (ReviveAttempt attempt in reviving.Values)
+                {
+                    attempt.Interrupt();
+                }
+            }
             if (active)
             {
                 Watching(nm, paused);
             }
-            else if (nm != null && !nm.dead && inLevel && !paused)
+            else if (canRevive)
             {
                 Reviving(nm);
-            }
-            else
-            {
-                reviving.Clear();
             }
             Draw(inLevel, paused);
         }
@@ -574,44 +591,66 @@ namespace Killcraft
 
         private static void Reviving(NewMovement nm)
         {
-            if (MinosMode.Round)
-            {
-                return;
-            }
             float need = Mathf.Clamp(Plugin.ReviveSeconds.Value, 1f, 10f);
-            shownReviving = int.MinValue;
             bool send = Time.unscaledTime - reviveSentAt > 0.2f;
             foreach (int id in Room.Peers)
             {
                 Profiles.Info i = Profiles.Of(id);
-                bool down = i.Fresh && i.State == Profiles.StateDead && (i.Flags & Profiles.FlagRevivable) != 0 && i.Scene == SceneHelper.CurrentScene;
+                bool down = i.Fresh && i.State == Profiles.StateDead && (i.Flags & (Profiles.FlagRevivable | Profiles.FlagWatching)) == Profiles.FlagRevivable && i.Scene == SceneHelper.CurrentScene;
                 bool near = down && RemotePlayers.HeadOf(id, out Vector3 head) && (head - nm.transform.position).magnitude < ReviveRange + 1.6f * Coords.U;
+                reviving.TryGetValue(id, out ReviveAttempt attempt);
                 if (!near)
                 {
-                    reviving.Remove(id);
+                    attempt?.Interrupt();
+                    if (!down)
+                    {
+                        reviving.Remove(id);
+                    }
                     continue;
                 }
-                reviving.TryGetValue(id, out float t);
-                t += Time.unscaledDeltaTime;
-                reviving[id] = t;
-                float progress = Mathf.Clamp01(t / need);
+                if (attempt == null || attempt.Death != i.Death)
+                {
+                    reviving[id] = attempt = new ReviveAttempt(i.Death);
+                }
+                if (!attempt.Advance(Time.unscaledDeltaTime, need, out float progress))
+                {
+                    continue;
+                }
                 shownReviving = id;
                 shownRevivingProgress = progress;
                 if (send || progress >= 1f)
                 {
-                    KillNet.Send(ReviveMessage, KillNet.ToPlayer, w => w.Write(progress), id);
+                    SendRevive(id, progress, attempt.Death, false);
                 }
-                if (progress >= 1f)
+                // Older peers have no death ID and cannot acknowledge a revive.
+                if (attempt.Death == 0 && progress >= 1f)
                 {
-                    reviving.Remove(id);
-                    Plugin.Log.LogInfo($"spectate: revived {Profiles.NameOf(id)}");
-                    PartyChat.System($"You revived {Typing.Escape(Profiles.NameOf(id))}.");
-                    Score.Revived();
+                    Credit(id, 0);
                 }
             }
             if (send)
             {
                 reviveSentAt = Time.unscaledTime;
+            }
+        }
+
+        private static void SendRevive(int id, float progress, int death, bool confirmed)
+        {
+            KillNet.Send(ReviveMessage, KillNet.ToPlayer, w =>
+            {
+                w.Write(progress);
+                w.Write(death);
+                w.Write(confirmed);
+            }, id);
+        }
+
+        private static void Credit(int id, int death)
+        {
+            if (reviving.TryGetValue(id, out ReviveAttempt attempt) && attempt.Confirm(death))
+            {
+                Plugin.Log.LogInfo($"spectate: revived {Profiles.NameOf(id)}");
+                PartyChat.System($"You revived {Typing.Escape(Profiles.NameOf(id))}.");
+                Score.Revived();
             }
         }
 
@@ -688,7 +727,22 @@ namespace Killcraft
             if (type == ReviveMessage)
             {
                 float progress = r.ReadSingle();
-                if (!active || watching || !Plugin.Revive.Value || MinosMode.Round)
+                long extra = r.BaseStream.Length - r.BaseStream.Position;
+                if (!Room.Shared || !Room.Peers.Contains(from) || !(progress >= 0f && progress <= 1f)
+                    || (extra != 0 && extra < 5))
+                {
+                    return;
+                }
+                int death = extra == 0 ? 0 : r.ReadInt32();
+                if (extra != 0 && r.ReadBoolean())
+                {
+                    if (progress == 1f && death != 0)
+                    {
+                        Credit(from, death);
+                    }
+                    return;
+                }
+                if (!Revivable || (death != 0 && death != Death))
                 {
                     return;
                 }
@@ -697,22 +751,28 @@ namespace Killcraft
                 revivedAt = Time.unscaledTime;
                 if (progress >= 1f)
                 {
-                    Plugin.Log.LogInfo($"spectate: revived by {Profiles.NameOf(from)}");
-                    PartyChat.System($"{Typing.Escape(Profiles.NameOf(from))} revived you.");
                     CameraController cc = MonoSingleton<CameraController>.Instance;
-                    Revive(downAt + Vector3.up * 0.5f, cc != null ? yaw : 0f, false);
+                    if (Revive(downAt + Vector3.up * 0.5f, cc != null ? yaw : 0f, false))
+                    {
+                        if (death != 0)
+                        {
+                            SendRevive(from, 1f, death, true);
+                        }
+                        Plugin.Log.LogInfo($"spectate: revived by {Profiles.NameOf(from)}");
+                        PartyChat.System($"{Typing.Escape(Profiles.NameOf(from))} revived you.");
+                    }
                 }
             }
         }
 
         // V1 up again at a place, facing a way (and that checkpoint made this player's own too).
-        private static void Revive(Vector3 at, float facing, bool checkpoint)
+        private static bool Revive(Vector3 at, float facing, bool checkpoint)
         {
             Stop();
             NewMovement nm = MonoSingleton<NewMovement>.Instance;
             if (nm == null)
             {
-                return;
+                return false;
             }
             try
             {
@@ -743,6 +803,7 @@ namespace Killcraft
                 {
                     TakeCheckpoint(at);
                 }
+                return !nm.dead;
             }
             catch (Exception e)
             {
@@ -754,6 +815,7 @@ namespace Killcraft
                 catch
                 {
                 }
+                return false;
             }
         }
 

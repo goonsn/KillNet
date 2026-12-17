@@ -2,12 +2,19 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
+using KillNetSelector;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
 namespace Killcraft
 {
-    [BepInPlugin("dev.killcraft", "Killcraft", "2.0.3")]
+    [BepInPlugin(MultiplayerMods.KillNet, "Killcraft", "2.0.3")]
+    // Fail-safe for incomplete installs. With the selector present, only the chosen mod reaches this check.
+    [BepInIncompatibility(MultiplayerMods.Polarite)]
+    [BepInIncompatibility(MultiplayerMods.Testrite)]
+    [BepInIncompatibility(MultiplayerMods.Bloodlink)]
+    [BepInIncompatibility(MultiplayerMods.UltrakillPvp)]
+    [BepInIncompatibility(MultiplayerMods.Jaket)]
     public sealed class Plugin : BaseUnityPlugin
     {
         internal static ManualLogSource Log;
@@ -72,13 +79,14 @@ namespace Killcraft
         internal static ConfigEntry<int> PartyMax;
         internal static ConfigEntry<bool> PartyCheats, AutoRejoin, PartyOpen;
         internal static ConfigEntry<bool> AskMode;
-        internal static ConfigEntry<int> VoiceMode;
+        internal static ConfigEntry<int> VoiceMode, ChatTts;
         internal static ConfigEntry<string> VoiceKey;
         internal static ConfigEntry<float> VoiceVolume;
         internal static ConfigEntry<bool> VoiceProximity;
         internal static ConfigEntry<bool> BootLine;
         internal static ConfigEntry<int> MyColor;
-        internal static ConfigEntry<string> BodyColour, LightsColour, WingsColour;
+        internal static ConfigEntry<string> BodyColour, LightsColour, WingsColour, MetalColour;
+        internal static ConfigEntry<float> BodyShininess;
         internal static ConfigEntry<bool> ReplaysOn;
         internal static ConfigEntry<bool> PartyHudOn, PartyStyleOn;
         internal static ConfigEntry<bool> NameTags;
@@ -88,6 +96,7 @@ namespace Killcraft
         internal static ConfigEntry<float> BossHealthPerPlayer, EnemyHealthPerPlayer;
         internal static ConfigEntry<int> PartyMode, Hat;
         internal static ConfigEntry<bool> LevelVote, Scoreboard, Pings, TalkIcons, VersusScore, VersusLayer;
+        internal static ConfigEntry<bool> SteamRichPresence;
         internal static ConfigEntry<string> PingKey, ScoreboardKey;
         internal static ConfigEntry<bool> SpectateOnDeath, Revive, SpectateThirdPerson;
         internal static ConfigEntry<float> ReviveSeconds;
@@ -198,18 +207,22 @@ namespace Killcraft
                 "Set by KillNet while you're in a party (cleared when you leave it or quit): still set at the next start means ULTRAKILL crashed in one.");
             UnityEngine.Application.quitting += () => PartyOpen.Value = false;
             VoiceMode = cfg.Bind("Voice", "Mode", 1,
-                "Voice chat with the others in your world (through Steam: its microphone and levels): 0 off, 1 push to talk (VoiceKey), 2 open microphone.");
+                "Voice chat with the others in your world (through Steam: its microphone and levels): 0 off, 1 push to talk (VoiceKey), 2 open microphone, 3 toggle to talk (VoiceKey).");
             VoiceKey = cfg.Bind("Voice", "PushToTalkKey", "V",
-                "Hold to talk (push to talk). A Unity Input System key name (V, B, T, CapsLock, LeftAlt, ...) or Mouse4 / Mouse5.");
+                "Hold (or press in toggle mode) to talk. A Unity Input System key name (V, B, T, CapsLock, LeftAlt, ...) or Mouse4 / Mouse5.");
             VoiceVolume = cfg.Bind("Voice", "Volume", 1f, "How loud the others' voices are, 0 to 3.");
             VoiceProximity = cfg.Bind("Voice", "FromTheirV1", true,
                 "In the same level, a player's voice comes from where their V1 is (quieter far away). Off: everyone's heard the same everywhere.");
+            ChatTts = cfg.Bind("Voice", "ChatTts", 0,
+                "Optional robotic V1-style TTS fallback for party chat messages (spatialized from each player's V1): 0 off, 1 others' messages, 2 everyone's messages.");
             BootLine = cfg.Bind("General", "BootScreenLine", true, "KILLCRAFT ... in ULTRAKILL's start-up check (the intro).");
             MyColor = cfg.Bind("Party", "MyColor", -1,
                 "Your colour in the party (your name, your card): -1 one picked for you, 0 red, 1 orange, 2 yellow, 3 green, 4 cyan, 5 blue, 6 purple, 7 pink, 8 white.");
             BodyColour = cfg.Bind("Party", "V1Body", "", "Your V1's main colour, as the others see it: a hex colour like 7A3FD1, or empty for V1's own blue.");
             LightsColour = cfg.Bind("Party", "V1Lights", "", "Your V1's lights' colour (hex, or empty for its own yellow).");
             WingsColour = cfg.Bind("Party", "V1Wings", "", "Your V1's wings' glow (hex, or empty for its own orange).");
+            MetalColour = cfg.Bind("Party", "V1Metal", "", "Your V1's metal/chassis colour (hex, or empty for V1's own).");
+            BodyShininess = cfg.Bind("Party", "V1Shininess", 0f, "Metallic shininess on your V1's armour, 0 to 1.");
             ReplaysOn = cfg.Bind("Replays", "Record", true, "Keep a replay of each run (saved at the level's end, or from the REPLAY tab of the panel in the Esc menu).");
             PartyHudOn = cfg.Bind("Party", "PartyHud", true, "In a level: the other party members' cards at the top left (health, checkpoints, skulls, dead, finished).");
             PartyStyleOn = cfg.Bind("Party", "PartyStyleMeter", true,
@@ -242,6 +255,8 @@ namespace Killcraft
             PingKey = cfg.Bind("Party", "PingKey", "Mouse3",
                 "Marks what you look at (an enemy, or the spot) for the others: Mouse3 is the wheel's button; or Mouse4 / Mouse5, or a key name (G, ...).");
             TalkIcons = cfg.Bind("Party", "TalkingIcons", true, "A speaker over whoever's talking on voice chat, and on their card.");
+            SteamRichPresence = cfg.Bind("Party", "SteamRichPresence", true,
+                "Show your current level and party size in Steam Friends Rich Presence (disabled for private lobbies).");
             Hat = cfg.Bind("Party", "Hat", 0, "What your V1 wears, as the others (and you, in third person) see it: 0 none, 1 halo, 2 horns, 3 crown, " +
                 "4 party hat, 5 antenna, 6 top hat, 7 visor.");
             SpectateOnDeath = cfg.Bind("Multiplayer", "SpectateOnDeath", true,

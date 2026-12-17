@@ -677,6 +677,8 @@ namespace Killcraft
         public static void Forget()
         {
             others.Clear();
+            On = wasIn = false;
+            menuSeen = true;
         }
     }
 }

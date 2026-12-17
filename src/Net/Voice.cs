@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using Steamworks;
 using UnityEngine;
 
@@ -8,9 +10,9 @@ namespace Killcraft
 {
     // Voice chat between the players in this world. Steam records and compresses this player's
     // microphone (its own voice chat's: Steam's input device and levels), sent to everyone in the world
-    // (KillNet's route 4, through Minecraft as the rest), and played back per player: from their V1
-    // when they're in this level (it's heard from where they are), plainly otherwise.
-    // Push to talk (VoiceKey, V), an open microphone, or off: Killcraft's options.
+    // (KillNet's route 4), and played back per player: from their V1 when they're in this level
+    // (it's heard from where they are), plainly otherwise. Supports Off, Push-to-Talk, Open Mic,
+    // Toggle-to-Talk, and an optional robotic V1 Chat TTS fallback.
     internal static class Voice
     {
         public const byte VoiceMessage = 30;
@@ -24,6 +26,9 @@ namespace Killcraft
             public float[] Ring = new float[Rate * 2];
             public int Read, Write, Count;
             public bool Started;
+            public readonly Queue<float[]> TtsQueue = new Queue<float[]>();
+            public int TtsPos;
+            public volatile bool TtsPlaying;
             public float HeardAt = -100f;
             public float Level;
             // (Echo in big rooms, muffled underwater: ECHO & UNDERWATER.)
@@ -43,27 +48,43 @@ namespace Killcraft
                     }
                     for (int i = 0; i < data.Length; i++)
                     {
+                        float voice = 0f;
                         if (Started && Count > 0)
                         {
-                            data[i] = Ring[Read];
+                            voice = Ring[Read];
                             Read = (Read + 1) % Ring.Length;
                             Count--;
                         }
                         else
                         {
-                            data[i] = 0f;
                             Started = false;
                         }
+                        float tts = 0f;
+                        if (TtsQueue.Count > 0)
+                        {
+                            float[] cur = TtsQueue.Peek();
+                            if (TtsPos < cur.Length)
+                            {
+                                tts = cur[TtsPos++];
+                            }
+                            if (TtsPos >= cur.Length)
+                            {
+                                TtsQueue.Dequeue();
+                                TtsPos = 0;
+                            }
+                        }
+                        TtsPlaying = TtsQueue.Count > 0;
+                        data[i] = Mathf.Clamp(voice + tts, -1f, 1f);
                     }
                 }
             }
         }
 
         private static readonly Dictionary<int, Speaker> speakers = new Dictionary<int, Speaker>();
-        private static bool recording, transmitting, failed;
-        private static float sentAt = -100f, releasedAt = -100f;
-        // (After letting go of the key: what Steam had still coming in, sent for this long.)
-        private const float Tail = 0.3f;
+        private static readonly ConcurrentQueue<(int Id, float[] Samples)> pendingTts = new ConcurrentQueue<(int, float[])>();
+        private static bool recording, toggleOpen, failed;
+        private static readonly MicTransmission mic = new MicTransmission();
+        private static float sentAt = -100f;
         private static UnityEngine.InputSystem.Key key = UnityEngine.InputSystem.Key.None;
         private static string keyName = "";
         private static readonly MemoryStream pcm = new MemoryStream();
@@ -71,13 +92,14 @@ namespace Killcraft
         // Deafened: nobody's heard (this player still talks). Testing the mic: this player hears themselves.
         public static bool Deafened;
         public static bool TestingMic;
-        private const int MeId = -77;
+        private const int MeId = -77, SelfTtsId = -78;
 
         public static bool IsSpeaking(int id) => speakers.TryGetValue(id, out Speaker s) && Time.unscaledTime - s.HeardAt < 0.35f;
 
         // This player's microphone is on (and Steam's sending what it hears).
-        public static bool Talking => transmitting && Time.unscaledTime - sentAt < 0.4f;
-        public static bool MicOpen => transmitting;
+        public static bool Talking => mic.Open && Time.unscaledTime - sentAt < 0.4f;
+        public static bool MicOpen => mic.Open;
+        public static bool ToggleOpen => toggleOpen;
 
         // Whose voice is coming in now.
         public static IEnumerable<int> Speaking()
@@ -91,21 +113,39 @@ namespace Killcraft
             }
         }
 
+        public static void ResetLobby()
+        {
+            mic.Reset();
+            toggleOpen = TestingMic = false;
+            sentAt = -100f;
+        }
+
         public static void Frame(bool typing)
         {
-            if (failed)
+            if (!PartyMenu.Open && !KillcraftPanel.Open)
             {
-                return;
+                TestingMic = false;
+            }
+            if (!failed)
+            {
+                try
+                {
+                    Record(typing);
+                }
+                catch (Exception e)
+                {
+                    failed = true;
+                    Plugin.Log.LogWarning($"voice: Steam's voice chat failed ({e.Message}); mic disabled this session");
+                }
             }
             try
             {
-                Record(typing);
+                DrainTts();
                 Place();
             }
             catch (Exception e)
             {
-                failed = true;
-                Plugin.Log.LogWarning($"voice: Steam's voice chat failed ({e.Message}); no voice chat this time");
+                Plugin.Log.LogWarning($"voice: speaker update failed ({e.Message})");
             }
         }
 
@@ -117,7 +157,17 @@ namespace Killcraft
             // switched with the push-to-talk key: starting it opens the microphone, and the game waited
             // for that (130 to 220 ms) at each press. What comes in while the key isn't held is thrown away.
             bool armed = steam && (KillNet.Connected || TestingMic) && (mode != 0 || TestingMic);
-            bool send = armed && !typing && (mode == 2 || TestingMic || KeyHeld());
+            if (mode != 3 || !armed || TestingMic)
+            {
+                toggleOpen = false;
+            }
+            else if (!typing && KeyState(justPressed: true))
+            {
+                toggleOpen = !toggleOpen;
+                Plugin.Log.LogInfo($"voice: toggle mic {(toggleOpen ? "on" : "off")}");
+            }
+            bool talk = mode == 2 || (mode == 3 && toggleOpen) || (mode == 1 && armed && KeyState(justPressed: false));
+            bool sending = mic.Update(Time.unscaledTime, armed, TestingMic, typing, talk);
             if (armed != recording && steam)
             {
                 SteamUser.VoiceRecord = armed;
@@ -125,28 +175,22 @@ namespace Killcraft
             }
             if (!steam)
             {
-                recording = transmitting = false;
+                recording = toggleOpen = false;
                 return;
             }
-            if (transmitting && !send)
-            {
-                releasedAt = Time.unscaledTime;
-            }
-            transmitting = send;
-            // (Also just after letting go: the last of it.)
-            bool sending = send || Time.unscaledTime - releasedAt < Tail;
             if (recording && SteamUser.HasVoiceData)
             {
                 byte[] data = SteamUser.ReadVoiceDataBytes();
-                if (!sending)
+                if (data == null || data.Length == 0 || data.Length >= 20000)
                 {
                     return;
                 }
-                if (data != null && data.Length > 0 && data.Length < 20000 && TestingMic)
+                if (TestingMic)
                 {
                     Hear(MeId, data);
+                    return;
                 }
-                if (data != null && data.Length > 0 && data.Length < 20000 && KillNet.Connected && mode != 0)
+                if (sending)
                 {
                     KillNet.Send(VoiceMessage, KillNet.ToEveryone, w =>
                     {
@@ -158,7 +202,7 @@ namespace Killcraft
             }
         }
 
-        private static bool KeyHeld()
+        private static bool KeyState(bool justPressed)
         {
             var keyboard = UnityEngine.InputSystem.Keyboard.current;
             var mouse = UnityEngine.InputSystem.Mouse.current;
@@ -175,14 +219,65 @@ namespace Killcraft
             {
                 if (name.Equals("Mouse4", StringComparison.OrdinalIgnoreCase))
                 {
-                    return mouse.backButton.isPressed;
+                    return justPressed ? mouse.backButton.wasPressedThisFrame : mouse.backButton.isPressed;
                 }
                 if (name.Equals("Mouse5", StringComparison.OrdinalIgnoreCase))
                 {
-                    return mouse.forwardButton.isPressed;
+                    return justPressed ? mouse.forwardButton.wasPressedThisFrame : mouse.forwardButton.isPressed;
                 }
             }
-            return keyboard != null && key != UnityEngine.InputSystem.Key.None && keyboard[key].isPressed;
+            if (keyboard != null && key != UnityEngine.InputSystem.Key.None)
+            {
+                var ctrl = keyboard[key];
+                return justPressed ? ctrl.wasPressedThisFrame : ctrl.isPressed;
+            }
+            return false;
+        }
+
+        public static void SpeakTts(int from, string text, bool isSelf)
+        {
+            if (string.IsNullOrWhiteSpace(text) || Deafened)
+            {
+                return;
+            }
+            if (!isSelf && Profiles.Of(from).Muted)
+            {
+                return;
+            }
+            int target = isSelf ? SelfTtsId : from;
+            int seed = from != 0 ? from : 1;
+            Task.Run(() =>
+            {
+                try
+                {
+                    float[] samples = ChatTts.Synthesize(text, seed, Rate);
+                    if (samples != null && samples.Length > 0)
+                    {
+                        pendingTts.Enqueue((target, samples));
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        public static void TestTts() => SpeakTts(Room.MyId != 0 ? Room.MyId : 1, "KillNet voice synthesizer online.", true);
+
+        private static void DrainTts()
+        {
+            while (pendingTts.TryDequeue(out var item))
+            {
+                Speaker s = SpeakerOf(item.Id);
+                lock (s.Lock)
+                {
+                    if (s.TtsQueue.Count < 3)
+                    {
+                        s.TtsQueue.Enqueue(item.Samples);
+                        s.TtsPlaying = true;
+                    }
+                }
+            }
         }
 
         // Another player's voice: decompressed (Steam's), into their speaker.
@@ -300,7 +395,12 @@ namespace Killcraft
                     (stale ??= new List<int>()).Add(kv.Key);
                     continue;
                 }
-                bool near = kv.Key != MeId && Plugin.VoiceProximity.Value && RemotePlayers.HeadOf(kv.Key, out Vector3 at);
+                if (s.TtsPlaying)
+                {
+                    s.HeardAt = Time.unscaledTime;
+                }
+                bool self = kv.Key == MeId || kv.Key == SelfTtsId;
+                bool near = !self && Plugin.VoiceProximity.Value && RemotePlayers.HeadOf(kv.Key, out Vector3 at);
                 if (near)
                 {
                     RemotePlayers.HeadOf(kv.Key, out at);
@@ -313,7 +413,11 @@ namespace Killcraft
                 {
                     s.Source.spatialBlend = 0f;
                 }
-                float own = kv.Key == MeId ? (TestingMic ? 1f : 0f) : Deafened ? 0f : Profiles.Of(kv.Key).Muted ? 0f : Mathf.Clamp(Profiles.Of(kv.Key).Volume, 0f, 2f);
+                float own = kv.Key == MeId ? (TestingMic ? 1f : 0f)
+                    : kv.Key == SelfTtsId ? (Deafened ? 0f : 1f)
+                    : Deafened ? 0f
+                    : Profiles.Of(kv.Key).Muted ? 0f
+                    : Mathf.Clamp(Profiles.Of(kv.Key).Volume, 0f, 2f);
                 s.Source.volume = volume * own;
                 Effects(kv.Key, s, near);
             }
@@ -333,7 +437,7 @@ namespace Killcraft
             {
                 return;
             }
-            bool on = Plugin.VoiceEffects.Value && id != MeId;
+            bool on = Plugin.VoiceEffects.Value && id != MeId && id != SelfTtsId;
             bool under = false;
             if (on)
             {
@@ -388,18 +492,14 @@ namespace Killcraft
 
         public static void Gui()
         {
-            if (failed)
-            {
-                return;
-            }
             string line = "";
-            if (Talking || (transmitting && Plugin.VoiceMode.Value == 1))
+            if (!failed && (Talking || (mic.Open && (Plugin.VoiceMode.Value == 1 || Plugin.VoiceMode.Value == 3))))
             {
-                line = "<color=#ff3030>● MIC</color>";
+                line = Plugin.VoiceMode.Value == 3 && toggleOpen ? "<color=#ff3030>● MIC (LIVE)</color>" : "<color=#ff3030>● MIC</color>";
             }
             foreach (int id in Speaking())
             {
-                if (id == MeId)
+                if (id == MeId || id == SelfTtsId)
                 {
                     continue;
                 }

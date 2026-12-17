@@ -16,7 +16,8 @@ namespace Killcraft
     // Listed for everyone (ListWorld 2), the host's Steam friends (1), or nobody (0: invites, codes).
     internal static class ServerList
     {
-        private const string Key = "killcraft", Version = "4";
+        // Version 4 used legacy Steam P2P. It cannot exchange messages with an SDR socket.
+        private const string Key = "killcraft", Version = "5";
 
         public sealed class Entry
         {
@@ -174,6 +175,7 @@ namespace Killcraft
                 CodeFound();
                 Joining();
                 Rejoin.Frame();
+                SteamPresence.Frame();
             }
             catch (Exception e)
             {
@@ -778,10 +780,11 @@ namespace Killcraft
                 }
                 return;
             }
-            if (lobby.GetData(Key) != Version)
+            string lobbyVersion = lobby.GetData(Key);
+            if (lobbyVersion != Version)
             {
                 lobby.Leave();
-                Plugin.Log.LogWarning($"server list: {from}'s party is from another Killcraft/KillNet version ({lobby.GetData(Key)})");
+                Plugin.Log.LogWarning($"server list: {from}'s party is from another Killcraft/KillNet version ({lobbyVersion})");
                 Failed("THAT PARTY RUNS ANOTHER VERSION", false, id);
                 ChatLines.Add($"{from}'s party runs another version of Killcraft/KillNet");
                 return;

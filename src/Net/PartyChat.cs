@@ -39,6 +39,11 @@ namespace Killcraft
             {
                 return;
             }
+            if (text[0] == '/')
+            {
+                RunCommand(text);
+                return;
+            }
             if (text.Length > 200)
             {
                 text = text.Substring(0, 200);
@@ -53,7 +58,238 @@ namespace Killcraft
             int me = Room.MyId;
             string name = me != 0 ? Profiles.Colored(me) : $"<color=#{Ui.Hex(Profiles.Mine.Color)}>{Typing.Escape(Profiles.Mine.SteamName)}</color>";
             Add($"{name}: {Typing.Escape(text)}", Kind.Chat);
+            if (Plugin.ChatTts.Value >= 2)
+            {
+                Voice.SpeakTts(me != 0 ? me : 1, text, true);
+            }
             Plugin.Log.LogInfo($"chat: {text}");
+        }
+
+        private static void RunCommand(string raw)
+        {
+            int space = raw.IndexOf(' ');
+            string cmd = (space < 0 ? raw : raw.Substring(0, space)).ToLowerInvariant();
+            string arg = space < 0 ? "" : raw.Substring(space + 1).Trim();
+            switch (cmd)
+            {
+                case "/help":
+                case "/?":
+                    System("Commands: /help, /players, /code, /clear, /level <X-X|name>, /pvp [on|off], /kick <name>");
+                    return;
+                case "/clear":
+                    Lines.Clear();
+                    Version++;
+                    return;
+                case "/code":
+                    string code = Profiles.PartyCode();
+                    if (string.IsNullOrEmpty(code))
+                    {
+                        System("No active party code.");
+                    }
+                    else
+                    {
+                        GUIUtility.systemCopyBuffer = code;
+                        System($"Party code: {Typing.Escape(code)} (copied to clipboard).");
+                    }
+                    return;
+                case "/players":
+                case "/list":
+                case "/who":
+                    ListPlayersCommand();
+                    return;
+                case "/level":
+                case "/lvl":
+                case "/map":
+                    LevelCommand(arg);
+                    return;
+                case "/pvp":
+                    PvpCommand(arg);
+                    return;
+                case "/kick":
+                    KickCommand(arg);
+                    return;
+                default:
+                    System($"Unknown command '{Typing.Escape(cmd)}'. Type /help for available commands.");
+                    return;
+            }
+        }
+
+        private static void ListPlayersCommand()
+        {
+            if (!Party.Heard || Party.Members.Count == 0)
+            {
+                System("Not connected to a party.");
+                return;
+            }
+            var parts = new List<string>(Party.Members.Count);
+            foreach (Party.Member m in Party.Members)
+            {
+                string tag = m.PartyHost ? " [HOST]" : "";
+                string where = Typing.Escape(Party.LevelName(m.Scene));
+                parts.Add($"{Profiles.Colored(m.Id)}{tag} ({where})");
+            }
+            System($"Party ({Party.Members.Count}): {string.Join(", ", parts)}");
+        }
+
+        private static void LevelCommand(string arg)
+        {
+            if (!Party.IAmHost)
+            {
+                System("Only the party host can change the level.");
+                return;
+            }
+            if (arg.Length == 0)
+            {
+                System("Usage: /level <code or name> (e.g. /level 1-4, /level p-1, /level sandbox, /level cg)");
+                return;
+            }
+            if (!TryResolveLevel(arg, out string scene, out string display, out string error))
+            {
+                System(error);
+                return;
+            }
+            System($"Loading {Typing.Escape(display)} for the party...");
+            Party.TakeEveryone(scene);
+        }
+
+        private static void PvpCommand(string arg)
+        {
+            if (arg.Length == 0)
+            {
+                System($"PvP is {(PvpSetting.On ? $"ON ({Mathf.RoundToInt(PvpSetting.Damage * 100f)}% damage)" : "OFF")}.");
+                return;
+            }
+            if (!Party.IAmHost)
+            {
+                System("Only the party host can change PvP.");
+                return;
+            }
+            string v = arg.ToLowerInvariant();
+            if (v == "on" || v == "1" || v == "true")
+            {
+                PvpSetting.Set(true);
+                System("PvP turned ON.");
+            }
+            else if (v == "off" || v == "0" || v == "false")
+            {
+                PvpSetting.Set(false);
+                System("PvP turned OFF.");
+            }
+            else
+            {
+                System("Usage: /pvp [on|off]");
+            }
+        }
+
+        private static void KickCommand(string arg)
+        {
+            if (!Party.IAmHost)
+            {
+                System("Only the party host can kick players.");
+                return;
+            }
+            if (arg.Length == 0)
+            {
+                System("Usage: /kick <player name>");
+                return;
+            }
+            var exact = new List<Party.Member>();
+            var prefix = new List<Party.Member>();
+            foreach (Party.Member m in Party.Members)
+            {
+                if (m.Id == Room.MyId || m.WorldHost)
+                {
+                    continue;
+                }
+                string name = Profiles.NameOf(m.Id);
+                if (string.Equals(name, arg, StringComparison.OrdinalIgnoreCase))
+                {
+                    exact.Add(m);
+                }
+                else if (name.StartsWith(arg, StringComparison.OrdinalIgnoreCase))
+                {
+                    prefix.Add(m);
+                }
+            }
+            List<Party.Member> hits = exact.Count > 0 ? exact : prefix;
+            if (hits.Count == 0)
+            {
+                System($"No player matching '{Typing.Escape(arg)}' found.");
+                return;
+            }
+            if (hits.Count > 1)
+            {
+                var names = new List<string>();
+                foreach (Party.Member m in hits)
+                {
+                    names.Add(Typing.Escape(Profiles.NameOf(m.Id)));
+                }
+                System($"Multiple players match '{Typing.Escape(arg)}': {string.Join(", ", names)}");
+                return;
+            }
+            Party.Member target = hits[0];
+            System($"Kicking {Profiles.Colored(target.Id)} from the party...");
+            Party.KickOut(target);
+        }
+
+        private static bool TryResolveLevel(string query, out string scene, out string display, out string error)
+        {
+            scene = "";
+            display = "";
+            error = "";
+            string q = query.Trim();
+            string lower = q.ToLowerInvariant();
+            if (lower == "sandbox" || lower == "construct" || lower == "uk_construct")
+            {
+                scene = "uk_construct";
+                display = "Sandbox";
+                return true;
+            }
+            if (lower == "cg" || lower == "cybergrind" || lower == "cyber grind" || lower == "the cyber grind" || lower == "endless")
+            {
+                scene = "Endless";
+                display = "The Cyber Grind";
+                return true;
+            }
+            string stripped = lower.StartsWith("level ", StringComparison.Ordinal) ? q.Substring(6).Trim() : q;
+            var partial = new List<(string Scene, string Name)>();
+            foreach (var (s, name) in Party.Levels())
+            {
+                int colon = name.IndexOf(':');
+                string num = colon > 0 ? name.Substring(0, colon).Trim() : "";
+                string title = colon > 0 ? name.Substring(colon + 1).Trim() : name;
+                if (string.Equals(s, q, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(num) && (string.Equals(num, q, StringComparison.OrdinalIgnoreCase) || string.Equals(num, stripped, StringComparison.OrdinalIgnoreCase)))
+                    || string.Equals(title, q, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, q, StringComparison.OrdinalIgnoreCase))
+                {
+                    scene = s;
+                    display = name;
+                    return true;
+                }
+                if (name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 || s.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    partial.Add((s, name));
+                }
+            }
+            if (partial.Count == 1)
+            {
+                scene = partial[0].Scene;
+                display = partial[0].Name;
+                return true;
+            }
+            if (partial.Count > 1)
+            {
+                var shown = new List<string>();
+                for (int i = 0; i < partial.Count && i < 5; i++)
+                {
+                    shown.Add(Typing.Escape(partial[i].Name));
+                }
+                error = $"Multiple levels match '{Typing.Escape(q)}': {string.Join(", ", shown)}{(partial.Count > 5 ? ", ..." : "")}";
+                return false;
+            }
+            error = $"Unknown level '{Typing.Escape(q)}'. Try e.g. /level 1-4, /level p-1, /level sandbox, /level cg.";
+            return false;
         }
 
         public static void Handle(int from, BinaryReader r)
@@ -64,6 +300,10 @@ namespace Killcraft
                 text = text.Substring(0, 200);
             }
             Add($"{Profiles.Colored(from)}: {Typing.Escape(text)}", Kind.Chat);
+            if (Plugin.ChatTts.Value >= 1)
+            {
+                Voice.SpeakTts(from, text, false);
+            }
             Plugin.Log.LogInfo($"chat: {Profiles.NameOf(from)}: {text}");
         }
 
@@ -91,6 +331,12 @@ namespace Killcraft
                 Lines.RemoveAt(0);
             }
             Version++;
+        }
+
+        public static void ResetRoster()
+        {
+            known.Clear();
+            lastHost = -1;
         }
 
         // Each frame: who's come and gone (the party's members), who's the host.

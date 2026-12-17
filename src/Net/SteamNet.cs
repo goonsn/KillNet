@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using Steamworks;
 using Steamworks.Data;
 using UnityEngine;
@@ -8,19 +9,19 @@ using UnityEngine;
 namespace Killcraft
 {
     // KillNet over Steam: the party is a Steam lobby (ServerList keeps it), and its messages go between
-    // the players' ULTRAKILLs peer to peer, through the lobby's owner. The owner's ULTRAKILL does what
-    // Killcraft's Minecraft server did (the mod's KillNet.java): who's in which room (the same level),
-    // who runs each room's enemies, who's in the party; and passes each message on to whom it's for.
-    // Everyone else sends theirs to the owner. Works the same with Minecraft or without it, so players
-    // of both can share a party.
+    // the players' ULTRAKILLs through Valve's SDR relays (SteamNetworkingSockets), routed via the lobby's
+    // owner. The owner's ULTRAKILL does what Killcraft's Minecraft server did (the mod's KillNet.java):
+    // who's in which room (the same level), who runs each room's enemies, who's in the party; and passes
+    // each message on to whom it's for. Everyone else sends theirs to the owner. Works the same with
+    // Minecraft or without it, so players of both can share a party.
     //
     // A message is as KillNet writes it (type, route, then what it says); passed on, it gets the
     // sender's id in front (4 bytes), -1 for the owner's own (type 100 rooms, 101 party, 103 kicked).
     internal static class SteamNet
     {
-        // (Steam P2P channel: Killcraft's own, out of the way of ULTRAKILL's and other mods'.)
-        private const int Channel = 41;
-        private const int MaxFrame = 30000;
+        // (Steam SDR virtual port: Killcraft's own, out of the way of ULTRAKILL's and other mods'.)
+        private const int VirtualPort = 41;
+        private const int MaxFrame = KillNet.MaxFrame;
         public const byte KickedMessage = 103;
 
         private sealed class Member
@@ -34,11 +35,151 @@ namespace Killcraft
             public long UuidMsb, UuidLsb;
         }
 
+        private sealed class HostSocket : ISocketManager
+        {
+            public void OnConnecting(Connection connection, ConnectionInfo info)
+            {
+                if (this != hostHandler)
+                {
+                    try { connection.Close(); } catch { }
+                    return;
+                }
+                ulong steam = info.Identity.SteamId.Value;
+                if (!InLobby || !IAmOwner || kicked.Contains(steam))
+                {
+                    try { connection.Close(false, 0, "not allowed"); } catch { }
+                    return;
+                }
+                if (!IsInLobby(steam))
+                {
+                    ReadLobby(now: true);
+                    if (!inLobby.Contains(steam))
+                    {
+                        Plugin.Log.LogInfo($"KillNet: ignored a Steam SDR connection from {steam} (not in the party)");
+                        try { connection.Close(false, 0, "not in party"); } catch { }
+                        return;
+                    }
+                }
+                connection.Accept();
+            }
+
+            public void OnConnected(Connection connection, ConnectionInfo info)
+            {
+                if (this != hostHandler)
+                {
+                    try { connection.Close(); } catch { }
+                    return;
+                }
+                ulong steam = info.Identity.SteamId.Value;
+                if (!InLobby || !IAmOwner || kicked.Contains(steam) || !IsInLobby(steam))
+                {
+                    try { connection.Close(); } catch { }
+                    return;
+                }
+                bool replacing = peerConns.TryGetValue(steam, out Connection prev) && prev != connection;
+                peerConns[steam] = connection;
+                if (replacing)
+                {
+                    try { prev.Close(); } catch { }
+                }
+                MemberOf(steam);
+                roomsChanged = true;
+                Plugin.Log.LogInfo($"KillNet: {NameOf(steam)} connected via Steam SDR relay");
+            }
+
+            public void OnDisconnected(Connection connection, ConnectionInfo info)
+            {
+                try { connection.Close(); } catch { }
+                if (this != hostHandler)
+                {
+                    return;
+                }
+                ulong steam = info.Identity.SteamId.Value;
+                // A reconnect can replace the connection before its old close callback arrives.
+                if (!peerConns.TryGetValue(steam, out Connection cur) || cur != connection)
+                {
+                    return;
+                }
+                peerConns.Remove(steam);
+                if (members.Remove(steam))
+                {
+                    roomsChanged = true;
+                }
+                Plugin.Log.LogInfo($"KillNet: {NameOf(steam)} disconnected from relay ({info.EndReason})");
+            }
+
+            public void OnMessage(Connection connection, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel)
+            {
+                if (this != hostHandler || size < 2 || size > MaxFrame || data == IntPtr.Zero
+                    || !peerConns.TryGetValue(identity.SteamId.Value, out Connection current) || current != connection)
+                {
+                    return;
+                }
+                var buf = new byte[size];
+                Marshal.Copy(data, buf, 0, size);
+                incoming.Enqueue((identity.SteamId.Value, buf));
+            }
+        }
+
+        private sealed class PeerConnection : IConnectionManager
+        {
+            public readonly ulong Owner;
+
+            public PeerConnection(ulong owner)
+            {
+                Owner = owner;
+            }
+
+            public void OnConnecting(ConnectionInfo info) { }
+
+            public void OnConnected(ConnectionInfo info)
+            {
+                if (this != clientHandler)
+                {
+                    return;
+                }
+                OwnerHeardAt = Time.unscaledTime;
+                Plugin.Log.LogInfo($"KillNet: connected to {NameOf(Owner)} via Steam SDR relay");
+            }
+
+            public void OnDisconnected(ConnectionInfo info)
+            {
+                if (this != clientHandler)
+                {
+                    return;
+                }
+                ulong failedOwner = Owner;
+                CloseClient();
+                reconnectAt = Time.unscaledTime + 1.5f;
+                Plugin.Log.LogWarning($"KillNet: Steam SDR connection to {NameOf(failedOwner)} closed ({info.EndReason})");
+                ConnectionFailed?.Invoke(failedOwner);
+            }
+
+            public void OnMessage(IntPtr data, int size, long messageNum, long recvTime, int channel)
+            {
+                // Forwarded messages have the sender ID in addition to KillNet's frame.
+                if (this != clientHandler || size < 6 || size > MaxFrame + sizeof(int) || data == IntPtr.Zero)
+                {
+                    return;
+                }
+                var buf = new byte[size];
+                Marshal.Copy(data, buf, 0, size);
+                incoming.Enqueue((Owner, buf));
+            }
+        }
+
         private static readonly Dictionary<ulong, Member> members = new Dictionary<ulong, Member>();
         private static readonly HashSet<ulong> kicked = new HashSet<ulong>();
         private static readonly HashSet<ulong> inLobby = new HashSet<ulong>();
         private static readonly List<ulong> left = new List<ulong>();
-        private static float roomsAt = -100f, lobbyReadAt = -100f;
+        private static readonly Dictionary<ulong, Connection> peerConns = new Dictionary<ulong, Connection>();
+        private static readonly Queue<(ulong From, byte[] Data)> incoming = new Queue<(ulong, byte[])>();
+        private static SocketManager serverSocket;
+        private static HostSocket hostHandler;
+        private static ConnectionManager clientSocket;
+        private static PeerConnection clientHandler;
+        private static ulong clientTarget;
+        private static float roomsAt = -100f, lobbyReadAt = -100f, reconnectAt = -100f;
         private static bool roomsChanged, hooked;
         private static ulong routedFor;
         private static long sinceCounter;
@@ -107,14 +248,25 @@ namespace Killcraft
             }
         }
 
-        private static void Transmit(ulong to, byte[] data, P2PSend how)
+        private static void Transmit(ulong to, byte[] data, SendType how)
         {
             if (Local)
             {
                 LocalLink.Send(to, data);
                 return;
             }
-            SteamNetworking.SendP2PPacket(new SteamId { Value = to }, data, data.Length, Channel, how);
+            if (IAmOwner)
+            {
+                if (peerConns.TryGetValue(to, out Connection conn))
+                {
+                    conn.SendMessage(data, how);
+                }
+                return;
+            }
+            if (clientSocket != null && clientTarget == to && (clientSocket.Connected || clientSocket.Connecting))
+            {
+                clientSocket.Connection.SendMessage(data, how);
+            }
         }
 
         private static bool Next(out ulong from, out byte[] data)
@@ -123,20 +275,16 @@ namespace Killcraft
             {
                 return LocalLink.TryReceive(out from, out data);
             }
+            if (incoming.Count > 0)
+            {
+                var next = incoming.Dequeue();
+                from = next.From;
+                data = next.Data;
+                return true;
+            }
             from = 0;
             data = null;
-            if (!ServerList.SteamUp || !SteamNetworking.IsP2PPacketAvailable(out uint _, Channel))
-            {
-                return false;
-            }
-            P2Packet? p = SteamNetworking.ReadP2PPacket(Channel);
-            if (p == null)
-            {
-                return false;
-            }
-            from = p.Value.SteamId.Value;
-            data = p.Value.Data;
-            return true;
+            return false;
         }
 
         // A player's id in KillNet: small (replays move theirs up by ReplayPlayer.Fake), the same whoever
@@ -180,38 +328,127 @@ namespace Killcraft
                 LocalLink.Start();
                 return;
             }
-            SteamNetworking.OnP2PSessionRequest += id =>
-            {
-                // (Only from someone in this party.)
-                if (InLobby && IsInLobby(id.Value))
-                {
-                    SteamNetworking.AcceptP2PSessionWithUser(id);
-                }
-                else
-                {
-                    Plugin.Log.LogInfo($"KillNet: ignored a Steam connection from {id.Value} (not in the party)");
-                }
-            };
-            SteamNetworking.OnP2PConnectionFailed += (id, error) =>
-            {
-                Plugin.Log.LogWarning($"KillNet: Steam couldn't reach {new Friend(id).Name} ({error})");
-                ConnectionFailed?.Invoke(id.Value);
-            };
-            SteamMatchmaking.OnLobbyMemberJoined += (l, f) => roomsChanged = true;
-            SteamMatchmaking.OnLobbyMemberLeave += (l, f) => Gone(f.Id.Value);
-            SteamMatchmaking.OnLobbyMemberDisconnected += (l, f) => Gone(f.Id.Value);
-        }
-
-        private static void Gone(ulong steam)
-        {
-            members.Remove(steam);
-            roomsChanged = true;
             try
             {
-                SteamNetworking.CloseP2PSessionWithUser(new SteamId { Value = steam });
+                SteamNetworkingUtils.InitRelayNetworkAccess();
             }
-            catch
+            catch (Exception e)
             {
+                Plugin.Log.LogWarning($"KillNet: couldn't start Steam SDR relay access ({e.Message})");
+            }
+            SteamMatchmaking.OnLobbyMemberJoined += (l, f) => MembershipChanged(l, f, true);
+            SteamMatchmaking.OnLobbyMemberLeave += (l, f) => MembershipChanged(l, f, false);
+            SteamMatchmaking.OnLobbyMemberDisconnected += (l, f) => MembershipChanged(l, f, false);
+            Application.quitting += Shutdown;
+        }
+
+        private static void Shutdown()
+        {
+            CloseServer();
+            CloseClient();
+            incoming.Clear();
+        }
+
+        private static void CloseServer()
+        {
+            hostHandler = null;
+            foreach (Connection c in peerConns.Values)
+            {
+                try { c.Close(); } catch { }
+            }
+            peerConns.Clear();
+            if (serverSocket != null)
+            {
+                try { serverSocket.Close(); } catch { }
+                serverSocket = null;
+            }
+        }
+
+        private static void CloseClient()
+        {
+            clientHandler = null;
+            clientTarget = 0;
+            if (clientSocket != null)
+            {
+                try { clientSocket.Close(); } catch { }
+                clientSocket = null;
+            }
+        }
+
+        private static void SyncTransport()
+        {
+            if (Local || !ServerList.SteamUp)
+            {
+                return;
+            }
+            if (!InLobby)
+            {
+                CloseServer();
+                CloseClient();
+                return;
+            }
+            if (IAmOwner)
+            {
+                CloseClient();
+                if (serverSocket == null)
+                {
+                    hostHandler = new HostSocket();
+                    serverSocket = SteamNetworkingSockets.CreateRelaySocket(VirtualPort, hostHandler);
+                    if (serverSocket == null)
+                    {
+                        hostHandler = null;
+                    }
+                    else
+                    {
+                        Plugin.Log.LogInfo("KillNet: listening for party peers on Steam SDR relay");
+                    }
+                }
+                return;
+            }
+            CloseServer();
+            ulong owner = OwnerId;
+            if (owner == 0 || owner == Me)
+            {
+                CloseClient();
+                return;
+            }
+            if (clientSocket != null && clientTarget != owner)
+            {
+                CloseClient();
+                reconnectAt = -100f;
+            }
+            if (clientSocket == null && Time.unscaledTime >= reconnectAt)
+            {
+                clientHandler = new PeerConnection(owner);
+                clientTarget = owner;
+                clientSocket = SteamNetworkingSockets.ConnectRelay(new SteamId { Value = owner }, VirtualPort, clientHandler);
+                if (clientSocket == null)
+                {
+                    clientHandler = null;
+                    clientTarget = 0;
+                    reconnectAt = Time.unscaledTime + 1.5f;
+                }
+            }
+        }
+
+        private static void MembershipChanged(Lobby lobby, Friend friend, bool joined)
+        {
+            if (ServerList.Party?.Id.Value != lobby.Id.Value)
+            {
+                return;
+            }
+            lobbyReadAt = -100f;
+            roomsChanged = true;
+            if (joined)
+            {
+                return;
+            }
+            ulong steam = friend.Id.Value;
+            members.Remove(steam);
+            if (peerConns.TryGetValue(steam, out Connection c))
+            {
+                peerConns.Remove(steam);
+                try { c.Close(); } catch { }
             }
         }
 
@@ -257,6 +494,10 @@ namespace Killcraft
         // A party joined or left: nothing kept of the last.
         public static void PartyChanged()
         {
+            CloseServer();
+            CloseClient();
+            incoming.Clear();
+            reconnectAt = -100f;
             members.Clear();
             kicked.Clear();
             inLobby.Clear();
@@ -264,15 +505,17 @@ namespace Killcraft
             roomsChanged = true;
             routedFor = 0;
             OwnerHeardAt = Time.unscaledTime;
+            KillNet.ClearPartyInbox();
+            Party.ResetLobby();
         }
 
         // ---- sending ----
 
-        private static P2PSend HowFor(byte type, int length)
+        private static SendType HowFor(byte type, int length)
         {
             // (What's said again many times a second, newest wins: not held up by a lost one.)
             bool often = type == KillNet.PlayerState || type == V1Body.Moves || type == EnemySync.Snapshot || type == Voice.VoiceMessage || type == MinosMode.StateMessage;
-            return often && length <= 1100 ? P2PSend.UnreliableNoDelay : P2PSend.Reliable;
+            return often && length <= 1100 ? (SendType.Unreliable | SendType.NoDelay) : SendType.Reliable;
         }
 
         // A message from this player (as KillNet wrote it).
@@ -283,6 +526,7 @@ namespace Killcraft
                 return;
             }
             Hook();
+            SyncTransport();
             if (IAmOwner)
             {
                 Route(Me, data);
@@ -321,6 +565,12 @@ namespace Killcraft
                 return;
             }
             Hook();
+            if (!Local)
+            {
+                SyncTransport();
+                serverSocket?.Receive(256);
+                clientSocket?.Receive(256);
+            }
             int n = 0;
             while (n++ < 2000 && Next(out ulong from, out byte[] data))
             {
@@ -529,6 +779,18 @@ namespace Killcraft
                         Plugin.Log.LogInfo($"KillNet: kicking {NameOf(t.Steam.Value)} out of the party");
                         kicked.Add(t.Steam.Value);
                         SendTo(t, -1, new byte[] { KickedMessage, KillNet.ToRoom });
+                        if (peerConns.TryGetValue(t.Steam.Value, out Connection kc))
+                        {
+                            peerConns.Remove(t.Steam.Value);
+                            try
+                            {
+                                kc.Flush();
+                                kc.Close(true, 0, "kicked");
+                            }
+                            catch
+                            {
+                            }
+                        }
                         members.Remove(t.Steam.Value);
                         roomsChanged = true;
                     }

@@ -1,14 +1,14 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.AddressableAssets;
 
 namespace Killcraft
 {
-    // How a player's V1 looks to the others (and to themselves, third person): its colour (DEFAULT,
-    // RED, WHITE, BLACK, GOLD, GREEN, PURPLE: V1's own texture recoloured), and its guns as theirs are:
-    // the variant (ULTRAKILL colours a gun's cylinder, barrels, hammer, ... blue, green or red, as
-    // WeaponIcon does in first person) and their paint (the guns' colour presets, as GunColorGetter
-    // paints them).
+    // How a player's V1 looks to the others (and to themselves, in third person and first-person arms):
+    // V1's body and arms use ULTRAKILL's native custom-color shaders driven by a cached _IDTex mask
+    // and per-submesh MaterialPropertyBlock (_CustomColor1 body, _CustomColor2 lights/wings,
+    // _CustomColor3 metal, alpha shininess), and its guns use GunColorGetter's paint and variant.
     internal static class Skins
     {
         // The parts ULTRAKILL colours by variant (WeaponIcon's variationColoredRenderers; the
@@ -175,9 +175,10 @@ namespace Killcraft
 
         // ---- V1's colours ----
 
-        // V1's own textures, recoloured: its blue (the body, the wings' frames) in the body colour,
-        // its yellow lights in the lights colour; the wings' glow is the wing material's emissive
-        // colour.
+        // V1's own meshes, shaded with ULTRAKILL's native custom-color shaders: one cached template
+        // material and _IDTex mask per source material, and all colour/shininess changes applied via
+        // MaterialPropertyBlock (_CustomColor1 body, _CustomColor2 lights/wings, _CustomColor3 metal,
+        // with shininess in alpha).
         public sealed class Body
         {
             public Renderer R;
@@ -187,12 +188,31 @@ namespace Killcraft
             public Material[] Applied;
         }
 
+        private sealed class MaskPair
+        {
+            public Texture2D Neutral;
+            public Texture2D Id;
+        }
+
+        private const string ShaderVertexLit = "Assets/Shaders/Special/ULTRAKILL-vertexlit-customcolors.shader";
+        private const string ShaderVertexLitEmissive = "Assets/Shaders/Special/ULTRAKILL-vertexlit-customcolors-emissive.shader";
+        private const string ShaderUnlit = "Assets/Shaders/Main/ULTRAKILL-unlit-customcolors.shader";
+
+        private static readonly Color DefaultBody = new Color(0.24f, 0.42f, 1f);
+        private static readonly Color DefaultLights = new Color(1f, 0.8f, 0.2f);
+        private static readonly Color DefaultWings = new Color(1f, 0.5f, 0.15f);
+        private static readonly Color DefaultMetal = new Color(0.55f, 0.55f, 0.55f);
+
         private static readonly Body ownBody = new Body();
-        private static readonly Dictionary<string, Material> recoloured = new Dictionary<string, Material>();
-        private static readonly Dictionary<string, Texture2D> retextured = new Dictionary<string, Texture2D>();
-        // Each recoloured copy's own V1 material. A body copied from this player's (another player's
-        // V1 is a copy of it: V1Body) carries this player's look on it; its "original" materials have
-        // to be V1's own, or the others wore this player's colour (theirs plain, or recoloured from it).
+        private static readonly MaterialPropertyBlock bodyBlock = new MaterialPropertyBlock();
+        private static readonly Dictionary<int, Material> customMats = new Dictionary<int, Material>();
+        private static readonly Dictionary<int, MaskPair> masks = new Dictionary<int, MaskPair>();
+        private static readonly Dictionary<string, Shader> shaderCache = new Dictionary<string, Shader>();
+        private static readonly Dictionary<string, float> shaderFailedAt = new Dictionary<string, float>();
+        private static Cubemap fallbackCube;
+        // Each custom-shaded template's own V1 material. A body copied from this player's (another
+        // player's V1 is a copy of it: V1Body) carries this player's look on it; its "original"
+        // materials have to be V1's own, or the others would build templates from our template.
         private static readonly Dictionary<Material, Material> originOf = new Dictionary<Material, Material>();
 
         private static Material Origin(Material m)
@@ -214,11 +234,13 @@ namespace Killcraft
             return o;
         }
 
-        public static string LookKey(Profiles.Info who) => who == null ? "" : $"{K(who.Body)}|{K(who.Lights)}|{K(who.Wings)}";
+        public static string LookKey(Profiles.Info who) => who == null ? "" :
+            $"{K(who.Body)}|{K(who.Lights)}|{K(who.Wings)}|{K(who.Metal)}|{Mathf.RoundToInt(Mathf.Clamp01(who.Shininess) * 100f)}";
 
         private static string K(Color32 c) => c.a == 0 ? "-" : ColorUtility.ToHtmlStringRGB(c);
 
-        public static bool Plain(Profiles.Info who) => who == null || (who.Body.a == 0 && who.Lights.a == 0 && who.Wings.a == 0);
+        public static bool Plain(Profiles.Info who) => who == null
+            || (who.Body.a == 0 && who.Lights.a == 0 && who.Wings.a == 0 && who.Metal.a == 0 && who.Shininess <= 0.001f);
 
         // V1's body (v1_mdl) in a player's colours (none set: as it is).
         public static void SkinBody(GameObject root, Profiles.Info who, Body body)
@@ -256,134 +278,166 @@ namespace Killcraft
             body.Shown = key;
             if (Plain(who))
             {
-                body.R.sharedMaterials = body.Original;
+                if (!Same(now, body.Original))
+                {
+                    body.R.sharedMaterials = body.Original;
+                }
                 body.Applied = body.Original;
+                for (int i = 0; i < body.Original.Length; i++)
+                {
+                    body.R.SetPropertyBlock(null, i);
+                }
                 return;
             }
             var mats = new Material[body.Original.Length];
             for (int i = 0; i < mats.Length; i++)
             {
-                mats[i] = Recolour(body.Original[i], who);
+                Material orig = body.Original[i];
+                bool wing = orig != null && orig.name.IndexOf("Wing", StringComparison.OrdinalIgnoreCase) >= 0;
+                mats[i] = CustomMaterial(orig, wing) ?? orig;
             }
-            body.R.sharedMaterials = mats;
+            if (!Same(now, mats))
+            {
+                body.R.sharedMaterials = mats;
+            }
             body.Applied = mats;
-        }
-
-        // Copies of looks nobody wears now (a colour tried on the wheel, a player gone): freed a few
-        // seconds later, when nothing shows them any more.
-        private static readonly List<(UnityEngine.Object Obj, float At)> stale = new List<(UnityEngine.Object, float)>();
-
-        private static void Prune(Profiles.Info also)
-        {
-            if (recoloured.Count + retextured.Count < 24)
+            for (int i = 0; i < mats.Length; i++)
             {
-                return;
-            }
-            var looks = new HashSet<string>();
-            var paints = new HashSet<string>();
-            void Worn(Profiles.Info i)
-            {
-                looks.Add(LookKey(i));
-                paints.Add(K(i.Body) + "|" + K(i.Lights));
-                paints.Add(K(i.Body) + "|-");  // (the wings': their lights left)
-            }
-            Worn(also);
-            Worn(ownLook);
-            foreach (Profiles.Info i in Profiles.All())
-            {
-                Worn(i);
-            }
-            var drop = new List<string>();
-            foreach (var kv in recoloured)
-            {
-                if (!looks.Contains(kv.Key.Substring(kv.Key.IndexOf('|') + 1)))
+                Material orig = body.Original[i];
+                bool wing = orig != null && orig.name.IndexOf("Wing", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (mats[i] != null && mats[i] != orig)
                 {
-                    drop.Add(kv.Key);
-                }
-            }
-            foreach (string k in drop)
-            {
-                if (recoloured[k] != null)
-                {
-                    stale.Add((recoloured[k], Time.unscaledTime));
-                    originOf.Remove(recoloured[k]);
-                }
-                recoloured.Remove(k);
-            }
-            drop.Clear();
-            foreach (var kv in retextured)
-            {
-                if (!paints.Contains(kv.Key.Substring(kv.Key.IndexOf('|') + 1)))
-                {
-                    drop.Add(kv.Key);
-                }
-            }
-            foreach (string k in drop)
-            {
-                if (retextured[k] != null)
-                {
-                    stale.Add((retextured[k], Time.unscaledTime));
-                }
-                retextured.Remove(k);
-            }
-        }
-
-        private static void Bury()
-        {
-            for (int i = stale.Count - 1; i >= 0; i--)
-            {
-                if (Time.unscaledTime - stale[i].At > 3f)
-                {
-                    if (stale[i].Obj != null)
-                    {
-                        UnityEngine.Object.Destroy(stale[i].Obj);
-                    }
-                    stale.RemoveAt(i);
+                    ApplyBlock(body.R, i, orig, who, wing);
                 }
             }
         }
 
-        private static Material Recolour(Material m, Profiles.Info who)
+        private static Shader LoadShader(string address)
         {
-            m = Origin(m);
-            if (m == null)
+            if (shaderCache.TryGetValue(address, out Shader s) && s != null)
+            {
+                return s;
+            }
+            if (shaderFailedAt.TryGetValue(address, out float at) && Time.unscaledTime - at < 2f)
             {
                 return null;
             }
-            bool wing = m.name.IndexOf("Wing", StringComparison.OrdinalIgnoreCase) >= 0;
-            string key = m.GetInstanceID() + "|" + LookKey(who);
-            if (recoloured.TryGetValue(key, out Material done) && done != null)
-            {
-                return done;
-            }
-            Prune(who);
-            var copy = new Material(m) { name = m.name + " (Killcraft look)" };
             try
             {
-                Texture tex = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") : null;
-                Color32 lights = wing ? new Color32(0, 0, 0, 0) : who.Lights;
-                if (tex != null && (who.Body.a != 0 || lights.a != 0))
+                s = Addressables.LoadAssetAsync<Shader>(address).WaitForCompletion();
+                if (s != null)
                 {
-                    copy.SetTexture("_MainTex", RecolourTexture(tex, who.Body, lights));
-                }
-                if (wing && who.Wings.a != 0 && copy.HasProperty("_EmissiveColor"))
-                {
-                    copy.SetColor("_EmissiveColor", who.Wings);
+                    shaderCache[address] = s;
+                    return s;
                 }
             }
             catch (Exception e)
             {
-                Plugin.Log.LogWarning($"skins: couldn't recolour {m.name} ({e.Message})");
+                Plugin.Log.LogWarning($"skins: couldn't load shader {address} ({e.Message})");
             }
-            recoloured[key] = copy;
-            originOf[copy] = m;
+            shaderFailedAt[address] = Time.unscaledTime;
+            return null;
+        }
+
+        private static Shader ChooseShader(Material orig, bool wing)
+        {
+            bool emissive = wing || orig.HasProperty("_EmissiveColor") || orig.HasProperty("_EmissiveTex");
+            bool unlit = orig.shader != null && orig.shader.name.IndexOf("unlit", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (emissive)
+            {
+                return LoadShader(ShaderVertexLitEmissive) ?? LoadShader(ShaderVertexLit) ?? LoadShader(ShaderUnlit);
+            }
+            if (unlit)
+            {
+                return LoadShader(ShaderUnlit) ?? LoadShader(ShaderVertexLit);
+            }
+            return LoadShader(ShaderVertexLit) ?? LoadShader(ShaderUnlit);
+        }
+
+        private static Cubemap GetCubemap()
+        {
+            foreach (Material m in Resources.FindObjectsOfTypeAll<Material>())
+            {
+                if (m != null && m.HasProperty("_Cube"))
+                {
+                    Cubemap c = m.GetTexture("_Cube") as Cubemap;
+                    if (c != null)
+                    {
+                        return c;
+                    }
+                }
+            }
+            if (fallbackCube == null)
+            {
+                const int size = 16;
+                fallbackCube = new Cubemap(size, TextureFormat.RGBA32, true) { name = "Killcraft fallback cube" };
+                var px = new Color[size * size];
+                for (int f = 0; f < 6; f++)
+                {
+                    for (int y = 0; y < size; y++)
+                    {
+                        float t = y / (float)(size - 1);
+                        // (Brighter towards the top hemisphere for subtle metallic highlights.)
+                        float v = f == 2 ? 0.85f : f == 3 ? 0.2f : Mathf.Lerp(0.25f, 0.8f, t);
+                        Color col = new Color(v, v, v, 1f);
+                        for (int x = 0; x < size; x++)
+                        {
+                            px[y * size + x] = col;
+                        }
+                    }
+                    fallbackCube.SetPixels(px, (CubemapFace)f);
+                }
+                fallbackCube.Apply(true);
+            }
+            return fallbackCube;
+        }
+
+        private static Material CustomMaterial(Material orig, bool wing)
+        {
+            orig = Origin(orig);
+            if (orig == null)
+            {
+                return null;
+            }
+            int key = orig.GetInstanceID();
+            if (customMats.TryGetValue(key, out Material done) && done != null)
+            {
+                return done;
+            }
+            Texture tex = orig.HasProperty("_MainTex") ? orig.GetTexture("_MainTex") : null;
+            if (tex == null)
+            {
+                return null;
+            }
+            Shader shader = ChooseShader(orig, wing);
+            if (shader == null)
+            {
+                return null;
+            }
+            MaskPair pair = BuildMask(tex);
+            var copy = new Material(orig)
+            {
+                name = orig.name + " (Killcraft customcolors)",
+                shader = shader,
+            };
+            copy.SetTexture("_MainTex", pair.Neutral);
+            if (copy.HasProperty("_IDTex"))
+            {
+                copy.SetTexture("_IDTex", pair.Id);
+            }
+            if (copy.HasProperty("_Cube"))
+            {
+                copy.SetTexture("_Cube", GetCubemap());
+            }
+            customMats[key] = copy;
+            originOf[copy] = orig;
             return copy;
         }
 
-        private static Texture2D RecolourTexture(Texture tex, Color32 body, Color32 lights)
+        private static MaskPair BuildMask(Texture tex)
         {
-            string key = tex.GetInstanceID() + "|" + K(body) + "|" + K(lights);
-            if (retextured.TryGetValue(key, out Texture2D had) && had != null)
+            int key = tex.GetInstanceID();
+            if (masks.TryGetValue(key, out MaskPair had) && had.Neutral != null && had.Id != null)
             {
                 return had;
             }
@@ -392,41 +446,89 @@ namespace Killcraft
             RenderTexture was = RenderTexture.active;
             Graphics.Blit(tex, rt);
             RenderTexture.active = rt;
-            var read = new Texture2D(w, h, TextureFormat.RGBA32, true, false) { filterMode = tex.filterMode, wrapMode = tex.wrapMode };
-            read.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+            var neutral = new Texture2D(w, h, TextureFormat.RGBA32, true, false)
+            {
+                name = tex.name + " (Killcraft neutral)",
+                filterMode = tex.filterMode,
+                wrapMode = tex.wrapMode,
+            };
+            neutral.ReadPixels(new Rect(0, 0, w, h), 0, 0);
             RenderTexture.active = was;
             RenderTexture.ReleaseTemporary(rt);
-            Color32[] px = read.GetPixels32();
+
+            Color32[] px = neutral.GetPixels32();
+            var idPx = new Color32[px.Length];
             for (int i = 0; i < px.Length; i++)
             {
-                Color c = px[i];
-                Color.RGBToHSV(c, out float hue, out float sat, out float val);
-                Color o;
-                if (body.a != 0 && sat > 0.18f && hue > 0.5f && hue < 0.78f)
+                Color32 src = px[i];
+                Color.RGBToHSV(src, out float hue, out float sat, out float val);
+                if (sat > 0.18f && hue > 0.5f && hue < 0.78f)
                 {
-                    o = Replace(sat, val, body);
+                    byte lum = Math.Max(src.r, Math.Max(src.g, src.b));
+                    idPx[i] = new Color32(255, 0, 0, 255);
+                    px[i] = new Color32(lum, lum, lum, src.a);
                 }
-                else if (lights.a != 0 && sat > 0.3f && val > 0.3f && hue > 0.04f && hue < 0.2f)
+                else if (sat > 0.3f && val > 0.3f && hue > 0.04f && hue < 0.2f)
                 {
-                    o = Replace(sat, val, lights);
+                    byte lum = Math.Max(src.r, Math.Max(src.g, src.b));
+                    idPx[i] = new Color32(0, 255, 0, 255);
+                    px[i] = new Color32(lum, lum, lum, src.a);
+                }
+                else if (sat <= 0.18f && val >= 0.08f)
+                {
+                    byte lum = (byte)Mathf.Clamp(Mathf.RoundToInt(val / 0.55f * 255f), 0, 255);
+                    idPx[i] = new Color32(0, 0, 255, 255);
+                    px[i] = new Color32(lum, lum, lum, src.a);
                 }
                 else
                 {
-                    continue;
+                    idPx[i] = new Color32(0, 0, 0, 255);
                 }
-                px[i] = new Color32((byte)(o.r * 255f), (byte)(o.g * 255f), (byte)(o.b * 255f), px[i].a);
             }
-            read.SetPixels32(px);
-            read.Apply(true);
-            read.name = tex.name + " (Killcraft look)";
-            retextured[key] = read;
-            return read;
+            neutral.SetPixels32(px);
+            neutral.Apply(true);
+
+            var idTex = new Texture2D(w, h, TextureFormat.RGBA32, false, true)
+            {
+                name = tex.name + " (Killcraft IDTex)",
+                filterMode = tex.filterMode,
+                wrapMode = tex.wrapMode,
+            };
+            idTex.SetPixels32(idPx);
+            idTex.Apply(false);
+
+            var pair = new MaskPair { Neutral = neutral, Id = idTex };
+            masks[key] = pair;
+            return pair;
+        }
+
+        private static void ApplyBlock(Renderer r, int index, Material orig, Profiles.Info who, bool wing)
+        {
+            float shiny = Mathf.Clamp01(who.Shininess);
+            Color c1 = who.Body.a != 0 ? (Color)who.Body : DefaultBody;
+            c1.a = shiny;
+            Color c2 = wing
+                ? (who.Wings.a != 0 ? (Color)who.Wings : DefaultWings)
+                : (who.Lights.a != 0 ? (Color)who.Lights : DefaultLights);
+            c2.a = shiny;
+            Color c3 = who.Metal.a != 0 ? (Color)who.Metal : DefaultMetal;
+            c3.a = shiny;
+
+            bodyBlock.Clear();
+            bodyBlock.SetColor("_CustomColor1", c1);
+            bodyBlock.SetColor("_CustomColor2", c2);
+            bodyBlock.SetColor("_CustomColor3", c3);
+            if (wing && orig != null && orig.HasProperty("_EmissiveColor"))
+            {
+                bodyBlock.SetColor("_EmissiveColor", who.Wings.a != 0 ? (Color)who.Wings : orig.GetColor("_EmissiveColor"));
+            }
+            r.SetPropertyBlock(bodyBlock, index);
         }
 
         // ---- this player's own arms in first person, in their V1's colour ----
         // The arm holding the guns (T_MainArm, in each gun's model), the Feedbacker (T_Feedbacker) and
-        // the blue arm (Blue Arm): their blue plates as V1's body's are. The whiplash's green arm, the
-        // Knuckleblaster and the guns themselves keep their own colours.
+        // the blue arm (Blue Arm): their plates use the same custom-color shader and masks as V1's body.
+        // The whiplash's green arm, the Knuckleblaster and the guns themselves keep their own colours.
         private static readonly HashSet<string> ArmTextures = new HashSet<string> { "T_MainArm", "T_Feedbacker", "Blue Arm" };
         private static readonly Dictionary<Renderer, (Material[] Original, Material[] Shown)> arms = new Dictionary<Renderer, (Material[], Material[])>();
         private static readonly Profiles.Info ownLook = new Profiles.Info();
@@ -436,10 +538,11 @@ namespace Killcraft
 
         public static void OwnArms()
         {
-            Bury();
             ownLook.Body = Profiles.ParseColor(Plugin.BodyColour.Value);
             ownLook.Lights = Profiles.ParseColor(Plugin.LightsColour.Value);
             ownLook.Wings = Profiles.ParseColor(Plugin.WingsColour.Value);
+            ownLook.Metal = Profiles.ParseColor(Plugin.MetalColour.Value);
+            ownLook.Shininess = Mathf.Clamp01(Plugin.BodyShininess.Value);
             string key = LookKey(ownLook);
             float now = Time.unscaledTime;
             // (Each half second: a gun picked up or an arm switched to is a new model.)
@@ -496,7 +599,7 @@ namespace Killcraft
                         want = new Material[original.Length];
                         for (int i = 0; i < original.Length; i++)
                         {
-                            want[i] = IsArm(original[i]) ? Recolour(original[i], ownLook) : original[i];
+                            want[i] = IsArm(original[i]) ? (CustomMaterial(original[i], false) ?? original[i]) : original[i];
                         }
                     }
                     if (!Same(has, want))
@@ -504,6 +607,21 @@ namespace Killcraft
                         r.sharedMaterials = want;
                     }
                     arms[r] = (original, want);
+                    for (int i = 0; i < original.Length; i++)
+                    {
+                        if (!IsArm(original[i]))
+                        {
+                            continue;
+                        }
+                        if (plain || want[i] == original[i])
+                        {
+                            r.SetPropertyBlock(null, i);
+                        }
+                        else
+                        {
+                            ApplyBlock(r, i, original[i], ownLook, false);
+                        }
+                    }
                 }
             }
             catch (Exception e)
@@ -548,13 +666,6 @@ namespace Killcraft
                 }
             }
             return true;
-        }
-
-        // A pixel's shade kept, in the colour asked for.
-        private static Color Replace(float sat, float val, Color32 target)
-        {
-            Color.RGBToHSV(target, out float th, out float ts, out float tv);
-            return Color.HSVToRGB(th, Mathf.Lerp(sat, ts, 0.8f), Mathf.Clamp01(val * Mathf.Lerp(0.25f, 1.5f, tv)));
         }
     }
 }

@@ -103,11 +103,35 @@ namespace Killcraft
             }
         }
 
+        // Called on leave and entry, never on an ownership change within the same lobby.
+        public static void ResetLobby()
+        {
+            Members.Clear();
+            heardAt = -100f;
+            PlayAlone = false;
+            Room.ResetLobby();
+            PartyRules.ResetLobby();
+            LevelVote.ResetLobby();
+            PartyChat.ResetRoster();
+            Profiles.ResetLobby();
+            Score.Forget();
+            Versus.Forget();
+            Spectate.ResetLobby();
+            Voice.ResetLobby();
+            ReplayPlayer.ResetLobby();
+            PartyWake.ResetLobby();
+        }
+
         public static void HandleParty(BinaryReader r)
         {
             int n = r.ReadInt32();
+            if (n < 0 || n > 200)
+            {
+                return;
+            }
             var now = new List<Member>();
-            for (int i = 0; i < n && i < 200; i++)
+            var present = new HashSet<int>();
+            for (int i = 0; i < n; i++)
             {
                 var m = new Member { Id = r.ReadInt32() };
                 long msb = r.ReadInt64(), lsb = r.ReadInt64();
@@ -119,17 +143,26 @@ namespace Killcraft
                 m.PartyHost = (flags & 2) != 0;
                 m.Nether = (flags & 4) != 0;
                 now.Add(m);
+                present.Add(m.Id);
             }
             string before = HostName();
             int beforeId = HostId();
+            foreach (Member previous in Members)
+            {
+                if (!present.Contains(previous.Id))
+                {
+                    LevelVote.Remove(previous.Id);
+                    Spectate.ForgetPeer(previous.Id);
+                }
+            }
             Members.Clear();
             Members.AddRange(now);
             heardAt = Time.unscaledTime;
             string after = HostName();
-            if (before != after && after != "")
+            if (beforeId != HostId() && after != "")
             {
                 Plugin.Log.LogInfo($"party: {after} is the party host ({Members.Count} in the world)");
-                bool stillHere = Members.Exists(m => m.Id == beforeId);
+                bool stillHere = present.Contains(beforeId);
                 PartyRules.HostChanged(before, stillHere, after, HostId() == Room.MyId);
             }
         }

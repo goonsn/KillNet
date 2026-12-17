@@ -608,9 +608,10 @@ namespace Killcraft
             }
         }
 
-        // (Watching a replay: this player's keys don't change the gun in hand.)
+        // During a load or rewind the weapon can still be missing. Live input must
+        // stay out of GunControl.Update until the viewer leaves the replay.
         [HarmonyPatch(typeof(GunControl), "Update"), HarmonyPrefix]
-        private static bool GunKeys() => !active;
+        private static bool GunKeys() => !active && !pending;
 
         // Where a player was at `t`: between the two states either side of it.
         private static bool Sample(int id, float t, out Pose p)
@@ -660,6 +661,7 @@ namespace Killcraft
         // The level (again), the replay from the start, on to `to` once there.
         private static void Load(float to)
         {
+            ReplayCamera.Detach();
             active = false;
             pending = true;
             ended = false;
@@ -681,6 +683,8 @@ namespace Killcraft
 
         public static void Stop(bool toMenu)
         {
+            ReplayCamera.Stop();
+            barHidden = false;
             bool was = active || pending;
             if (was)
             {
@@ -751,13 +755,14 @@ namespace Killcraft
                 }
                 if (loading)
                 {
+                    ReplayCamera.Detach();
                     return;
                 }
                 Hold(nm);
-                Cursor.visible = true;
-                Cursor.lockState = CursorLockMode.None;
                 Unselect();
                 Keys(gamePaused);
+                if (!active) return; // A backwards seek started a reload.
+                ReplayCamera.Frame(nm.cc, !gamePaused && !Typing.Active && !covered, barHidden);
                 // (Not while the black's up after a jump on the timeline: it starts where it was put.)
                 if (!gamePaused && !paused && !ended && !covered)
                 {
@@ -847,6 +852,7 @@ namespace Killcraft
             if (Time.unscaledTime - pendingAt > 90f)
             {
                 Plugin.Log.LogWarning("replay: the level didn't load; not playing");
+                ReplayCamera.Stop();
                 pending = false;
                 return;
             }
@@ -898,6 +904,8 @@ namespace Killcraft
                 i.Body = Profiles.ParseColor(p.Body);
                 i.Lights = Profiles.ParseColor(p.Lights);
                 i.Wings = Profiles.ParseColor(p.Wings);
+                i.Metal = Profiles.ParseColor(p.Metal);
+                i.Shininess = Mathf.Clamp01(p.Shininess);
                 i.Scene = scene;
                 i.StatusAt = Time.unscaledTime;
             }
@@ -1718,9 +1726,9 @@ namespace Killcraft
                 return;
             }
             var kb = Keyboard.current;
-            var mouse = Mouse.current;
             if (kb != null)
             {
+                if (kb.cKey.wasPressedThisFrame) ReplayCamera.Toggle();
                 if (Leading && kb.spaceKey.wasPressedThisFrame)
                 {
                     TogglePause();
@@ -1792,6 +1800,7 @@ namespace Killcraft
 
         private static void NextPov(int step)
         {
+            ReplayCamera.Stop();
             if (povs.Count == 0)
             {
                 return;
@@ -1831,7 +1840,7 @@ namespace Killcraft
             }
             Vector3 feet = now.Feet, look = now.Look, velocity = now.Vel;
             float yaw = now.Yaw;
-            RemotePlayers.HiddenId = pov;
+            RemotePlayers.HiddenId = ReplayCamera.Enabled ? int.MinValue : pov;
             Vector3 root = feet + Vector3.up * Coords.FeetBelowRoot;
             nm.transform.position = root;
             if (nm.rb != null)
@@ -1866,8 +1875,10 @@ namespace Killcraft
         private static RectTransform strip, track, fill, handle, morePanel, pauseIcon, playIcon, nameRect;
         private static UiTimeline timeline;
         private static TextMeshProUGUI timeText, povName, togetherText;
-        private static UiButton playButton, speedButton, moreButton, back5, on5;
-        private const float StripH = 50f, MoreH = 46f, TrackLeft = 132f, RightW = 236f, TrackH = 14f;
+        private static UiButton playButton, speedButton, cameraButton, moreButton, back5, on5;
+        private static bool french;
+        private static string flightHint;
+        private const float StripH = 50f, MoreH = 46f, TrackLeft = 262f, RightW = 236f, TrackH = 14f;
 
         private static void Bar()
         {
@@ -1895,8 +1906,12 @@ namespace Killcraft
             moreButton.Set(more ? "▼" : "▲");
             morePanel.gameObject.SetActive(more);
             nameRect.anchoredPosition = new Vector2(0f, Below + StripH + (more ? MoreH + 6f : 0f) + 6f);
-            povName.text = pov != int.MinValue ? Typing.Escape(Profiles.NameOf(pov)) : "";
-            povName.color = pov != int.MinValue ? Profiles.Of(pov).Color : Color.white;
+            bool free = ReplayCamera.Enabled;
+            cameraButton.Set(free ? (french ? "C  ·  JOUEUR" : "C  ·  PLAYER")
+                : (french ? "C  ·  CAM LIBRE" : "C  ·  FREE CAM"));
+            povName.text = free ? flightHint
+                : pov != int.MinValue ? Typing.Escape(Profiles.NameOf(pov)) : "";
+            povName.color = !free && pov != int.MinValue ? Profiles.Of(pov).Color : Color.white;
             foreach (UiButton b in new[] { playButton, speedButton, back5, on5 })
             {
                 if (b.Interactable != Leading)
@@ -1905,7 +1920,13 @@ namespace Killcraft
                     b.Refresh();
                 }
             }
-            togetherText.text = !together ? "" : Leading ? "WATCHING TOGETHER  ·  YOU LEAD" : $"WATCHING TOGETHER  ·  {Typing.Escape(Profiles.NameOf(controller).ToUpperInvariant())} LEADS";
+            if (!together) togetherText.text = "";
+            else if (Leading) togetherText.text = french ? "LECTURE PARTAGÉE  ·  TU DIRIGES" : "WATCHING TOGETHER  ·  YOU LEAD";
+            else
+            {
+                string leader = Typing.Escape(Profiles.NameOf(controller).ToUpperInvariant());
+                togetherText.text = french ? $"LECTURE PARTAGÉE  ·  {leader} DIRIGE" : $"WATCHING TOGETHER  ·  {leader} LEADS";
+            }
         }
 
         private const float Inset = 18f, Below = 10f;
@@ -1926,6 +1947,14 @@ namespace Killcraft
 
         private static void BuildBar()
         {
+            french = KillNetSelector.DisplayLanguage.French();
+            // Input System key codes identify physical positions, including on AZERTY.
+            var kb = Keyboard.current;
+            string move = kb == null ? "WASD" : (kb.wKey.displayName + kb.aKey.displayName + kb.sKey.displayName + kb.dKey.displayName).ToUpperInvariant();
+            string previous = kb == null ? "Q" : kb.qKey.displayName.ToUpperInvariant();
+            flightHint = french
+                ? $"CAM LIBRE   {move} VOLER  ·  CLIC DROIT TOURNER  ·  R/F HAUT/BAS  ·  MAJ ACCÉLÉRER  ·  H MASQUER"
+                : $"FREE CAM    {move}  MOVE   ·   RMB  LOOK   ·   R / F  UP / DOWN   ·   SHIFT  FAST   ·   H  HIDE";
             bar = Ui.Canvas("Killcraft replay bar", 70, true);
             RectTransform root = (RectTransform)bar.transform;
             strip = Bottom(root, "Strip", 0f, StripH, new Color(0f, 0f, 0f, 0.78f));
@@ -1944,6 +1973,7 @@ namespace Killcraft
             ti.raycastTarget = false;
             ti.preserveAspect = true;
             speedButton = Ui.Button(strip, "1X", 16f, () => speedAt = (speedAt + 1) % Speeds.Length, 60f, 9f, 56f, 34f, TextAlignmentOptions.Center, true, 2f);
+            cameraButton = Ui.Button(strip, "", 13f, ReplayCamera.Toggle, 126f, 9f, 120f, 34f, TextAlignmentOptions.Center, true, 2f);
             speedButton.Bare = true;
 
             // The timeline.
@@ -1982,14 +2012,16 @@ namespace Killcraft
             moreButton.Bare = true;
 
             // Whose view, over the strip.
-            nameRect = Ui.Rect(root, "Name", 0f, 0f, 600f, 24f);
+            nameRect = Ui.Rect(root, "Name", 0f, 0f, 960f, 24f);
             nameRect.anchorMin = nameRect.anchorMax = new Vector2(0.5f, 0f);
             nameRect.pivot = new Vector2(0.5f, 0f);
             povName = Ui.Label(nameRect, "", 15f, Color.white, TextAlignmentOptions.Center);
 
             // ▲: the rest.
             morePanel = Bottom(root, "More", StripH + 6f, MoreH, new Color(0f, 0f, 0f, 0.65f));
-            Ui.Text(morePanel, "SPACE: PAUSE  ·  ← →: 5 S  ·  ↑ ↓: SPEED  ·  Q / E: PLAYER  ·  H: HIDE",
+            Ui.Text(morePanel, french
+                ? $"ESPACE  PAUSE  ·  ← →  5 S  ·  ↑ ↓  VITESSE  ·  {previous} / E  JOUEUR  ·  H  MASQUER"
+                : $"SPACE  PAUSE  ·  ← →  5 S  ·  ↑ ↓  SPEED  ·  {previous} / E  PLAYER  ·  H  HIDE",
                 11f, Ui.Grey, TextAlignmentOptions.MidlineLeft, 18f, 0f, 640f, MoreH);
             RectTransform mid = Ui.Rect(morePanel, "Buttons", 0f, 0f, 362f, MoreH);
             mid.anchorMin = mid.anchorMax = new Vector2(0.5f, 0.5f);
@@ -2000,7 +2032,7 @@ namespace Killcraft
             on5 = Ui.Button(mid, "+5 S", 14f, () => Seek(clock + 5f), 78f, y, 70f, h, TextAlignmentOptions.Center, true, 2.5f);
             Ui.Button(mid, "<", 15f, () => NextPov(-1), 168f, y, 34f, h, TextAlignmentOptions.Center, true, 2.5f);
             Ui.Button(mid, ">", 15f, () => NextPov(1), 208f, y, 34f, h, TextAlignmentOptions.Center, true, 2.5f);
-            UiButton exit = Ui.Button(mid, "EXIT", 14f, () => Stop(true), 262f, y, 100f, h, TextAlignmentOptions.Center, true, 2.5f);
+            UiButton exit = Ui.Button(mid, french ? "QUITTER" : "EXIT", 14f, () => Stop(true), 262f, y, 100f, h, TextAlignmentOptions.Center, true, 2.5f);
             exit.Accent = KillcraftPanel.KillRed;
             exit.Refresh();
             RectTransform tr = Ui.Rect(morePanel, "Together", 0f, 0f, 420f, MoreH);
@@ -2210,11 +2242,10 @@ namespace Killcraft
                 return;
             }
             sendAt = Time.unscaledTime + 1f / 12f;
-            const int Piece = 24000;
             for (int k = sends.Count - 1; k >= 0; k--)
             {
                 Sending_ s = sends[k];
-                int n = Math.Min(Piece, offered.Length - s.At);
+                int n = Math.Min(ReplayTransfer.Piece, offered.Length - s.At);
                 if (n <= 0)
                 {
                     sends.RemoveAt(k);
@@ -2248,9 +2279,19 @@ namespace Killcraft
         }
 
         // Receiving one.
-        private static byte[] incoming;
-        private static string incomingKey = "", incomingLevel = "";
-        private static int incomingFrom, incomingMeta, incomingKcr, incomingPng, incomingGot;
+        private static ReplayTransfer incoming;
+        private static string incomingKey = "";
+        private static int incomingFrom, incomingMeta, incomingKcr, incomingPng;
+
+        public static void ResetLobby()
+        {
+            incoming = null;
+            sends.Clear();
+            offered = Array.Empty<byte>();
+            offeredKey = "";
+            controller = int.MinValue;
+            together = false;
+        }
 
         public static void Handle(int from, byte type, BinaryReader r)
         {
@@ -2275,20 +2316,19 @@ namespace Killcraft
                         PartyChat.System($"{Typing.Escape(Profiles.NameOf(from))} is watching a replay with the party ({Typing.Escape(level)}): back in the menu to join.");
                         return;
                     }
+                    incoming = null;
                     Replay.Info have = Replay.Find(key);
                     if (have != null)
                     {
                         Follow(have, from);
                         return;
                     }
-                    incoming = new byte[meta + kcr + png];
+                    incoming = new ReplayTransfer(meta + kcr + png);
                     incomingKey = key;
-                    incomingLevel = level;
                     incomingFrom = from;
                     incomingMeta = meta;
                     incomingKcr = kcr;
                     incomingPng = png;
-                    incomingGot = 0;
                     KillNet.Send(WantMessage, KillNet.ToPlayer, w => w.Write(key), from);
                     PartyChat.Event($"GETTING {Typing.Escape(Profiles.NameOf(from).ToUpperInvariant())}'S REPLAY...");
                     break;
@@ -2308,16 +2348,11 @@ namespace Killcraft
                     string key = r.ReadString();
                     int at = r.ReadInt32();
                     int n = r.ReadUInt16();
-                    byte[] data = r.ReadBytes(n);
-                    if (incoming == null || key != incomingKey || from != incomingFrom || at < 0 || at + n > incoming.Length)
+                    if (incoming != null && key == incomingKey && from == incomingFrom && incoming.Accept(r, at, n))
                     {
-                        return;
-                    }
-                    Buffer.BlockCopy(data, 0, incoming, at, n);
-                    incomingGot += n;
-                    if (incomingGot >= incoming.Length)
-                    {
-                        Received();
+                        byte[] complete = incoming.Data;
+                        incoming = null;
+                        Received(complete);
                     }
                     break;
                 }
@@ -2368,21 +2403,20 @@ namespace Killcraft
             return om != null && om.mainMenu;
         }
 
-        private static void Received()
+        private static void Received(byte[] complete)
         {
             try
             {
                 Directory.CreateDirectory(Replay.Folder);
                 string b = Path.Combine(Replay.Folder, incomingKey);
-                File.WriteAllBytes(b + ".kcr", Slice(incoming, incomingMeta, incomingKcr));
+                File.WriteAllBytes(b + ".kcr", Slice(complete, incomingMeta, incomingKcr));
                 if (incomingPng > 0)
                 {
-                    File.WriteAllBytes(b + ".png", Slice(incoming, incomingMeta + incomingKcr, incomingPng));
+                    File.WriteAllBytes(b + ".png", Slice(complete, incomingMeta + incomingKcr, incomingPng));
                 }
-                File.WriteAllBytes(b + ".json", Slice(incoming, 0, incomingMeta));
+                File.WriteAllBytes(b + ".json", Slice(complete, 0, incomingMeta));
                 Plugin.Log.LogInfo($"replay: got {incomingKey} from {Profiles.NameOf(incomingFrom)}");
                 Replay.Info i = Replay.Find(incomingKey);
-                incoming = null;
                 if (i != null && InMenu())
                 {
                     Follow(i, incomingFrom);

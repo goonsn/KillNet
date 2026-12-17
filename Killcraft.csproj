@@ -14,12 +14,19 @@
     <GameDir Condition="'$(GameDir)' == '' And Exists('D:\SteamLibrary\steamapps\common\ULTRAKILL')">D:\SteamLibrary\steamapps\common\ULTRAKILL</GameDir>
     <GameDir Condition="'$(GameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL</GameDir>
     <Managed>$(GameDir)\ULTRAKILL_Data\Managed</Managed>
-    <PluginDir>$(GameDir)\BepInEx\plugins\Killcraft</PluginDir>
+    <!-- A custom PluginDir must never cause a second, unexpected install in the live game. -->
+    <PluginDir Condition="'$(PluginDir)' == ''">$(GameDir)\BepInEx\plugins\Killcraft</PluginDir>
+    <PluginParent>$([MSBuild]::NormalizePath('$(PluginDir)', '..'))</PluginParent>
+    <PatcherDir Condition="'$(PatcherDir)' == '' And '$([System.IO.Path]::GetFileName($(PluginParent)))' == 'plugins'">$([MSBuild]::NormalizePath('$(PluginParent)', '..', 'patchers'))</PatcherDir>
+    <PatcherDir Condition="'$(PatcherDir)' == ''">$(PluginDir)\patchers</PatcherDir>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- The launcher and the Minecraft mod are their own projects in this repo. -->
-    <Compile Remove="launcher/**;mcmod/**;design/**" />
+    <Compile Remove="launcher/**;mcmod/**;design/**;tests/**;selector/**" />
+    <Compile Include="selector/MultiplayerMods.cs;selector/DisplayLanguage.cs" />
+    <ProjectReference Include="selector/KillNet.Selector.csproj" ReferenceOutputAssembly="false"
+                      OutputItemType="SelectorAssembly" AdditionalProperties="GameDir=$(GameDir)" />
     <None Remove="launcher/**;mcmod/**;design/**" />
   </ItemGroup>
 
@@ -33,7 +40,7 @@
     <OutputPath>bin\$(Configuration)\killnet\</OutputPath>
   </PropertyGroup>
   <ItemGroup Condition="'$(KillNetOnly)' == 'true'">
-    <Compile Remove="src\Collision.cs;src\Combat.cs;src\Destruction.cs;src\HeldItems.cs;src\HudHider.cs;src\InputForward.cs;src\Launcher.cs;src\Link.cs;src\Lockout.cs;src\McAudio.cs;src\McCommand.cs;src\McSave.cs;src\MobHits.cs;src\ModeChoice.cs;src\Nether.cs;src\NetherWorld.cs;src\Overlay.cs;src\Proto.cs;src\SmileOs.cs;src\WorldRender.cs;src\OwnFolders.cs;src\Net\DiscordRpc.cs;src\Net\LocalLink.cs" />
+    <Compile Remove="src\Collision.cs;src\Combat.cs;src\Destruction.cs;src\HeldItems.cs;src\InputForward.cs;src\Launcher.cs;src\Link.cs;src\Lockout.cs;src\McAudio.cs;src\McCommand.cs;src\McSave.cs;src\MobHits.cs;src\ModeChoice.cs;src\Nether.cs;src\NetherWorld.cs;src\Overlay.cs;src\Proto.cs;src\SmileOs.cs;src\WorldRender.cs;src\OwnFolders.cs;src\Net\DiscordRpc.cs;src\Net\LocalLink.cs" />
   </ItemGroup>
 
   <!-- The hats' models (design\hats\build_hats.py and blender_kit.py make them), read by src\Net\Hats.cs. -->
@@ -74,6 +81,8 @@
   </ItemGroup>
 
   <Target Name="Deploy" AfterTargets="Build">
+    <Error Condition="'@(SelectorAssembly)' == ''" Text="KillNet startup selector was not built." />
+    <Copy SourceFiles="@(SelectorAssembly)" DestinationFolder="$(PatcherDir)" />
     <MakeDir Directories="$(PluginDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PluginDir)" />
     <Copy SourceFiles="second-player.bat" DestinationFolder="$(PluginDir)" Condition="'$(KillNetOnly)' != 'true'" />
